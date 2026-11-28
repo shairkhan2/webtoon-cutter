@@ -77,7 +77,14 @@ export function judgeLettering(r: LineReading, lineHeight: number, stripWidth: n
   const tall = lineHeight > 0.12 * stripWidth;
 
   if (r.en.conf >= 0.6 && isCreditText(en)) return { kind: 'watermark', why: `reads "${en}"` };
-  const english = r.en.conf >= 0.6 && letters >= 2 && letters >= 0.5 * nonSpace.length && !(hangul && r.ko.conf > r.en.conf);
+  // Garbled OCR of non-Latin UI / texture often mixes a few letters with symbol clusters ("Ri++m>",
+  // "78#1c4m*>", "O i$>"). Keep real phrases, star/angle formatting ("*GASP*", "<TITLE>"), and filenames.
+  const realWords = (en.match(/[A-Za-z]{3,}/g) ?? []).length;
+  const hasGarbledCluster = /\+\+|##|\^\^|~~|[+*#$%^~][>\\|/]/.test(nonSpace);
+  const straySyms = (nonSpace.match(/[+#$%^~|\\=_>]/g) ?? []).length;
+  const garbled = realWords < 2 && (hasGarbledCluster || (straySyms >= 2 && letters <= 5));
+  const english =
+    !garbled && r.en.conf >= 0.6 && letters >= 2 && letters >= 0.5 * nonSpace.length && !(hangul && r.ko.conf > r.en.conf);
   if (english) {
     // Height alone does not decide: shouted dialogue and captions are often as tall as sound
     // effects. A very tall single word the reader is unsure of is a sound effect.

@@ -37,6 +37,11 @@ const PROMO_RE = new RegExp(
     'advance chapters?',
     'exclusive(ly)?\\b',
     '(faster|fast|quick) (updates?|releases?)',
+    '(double|two|weekly|daily|regular) updates? (every|per week)',
+    'updates? per week',
+    'new (work|series) (released|launch(ed|ing)?)',
+    'please like\\b.{0,24}\\b(comment|favorite|favourite|subscribe|follow)',
+    'like\\s*,\\s*comment\\s*,?\\s*(and\\s*)?(favorite|favourite|subscribe|share)',
     'more (content|chapters)',
     'better quality',
     'dear readers',
@@ -51,7 +56,8 @@ const PROMO_RE = new RegExp(
     'purchas(e|ing) (the )?raws',
     'discover more',
     'chapters? up to',
-    '\\bscans\\b',
+    // Group header like "SCANS", "THUNDER SCANS", not dialogue like "BIOMETRIC SCANS BACKED BY".
+    '^[\\W_]*(?:[a-z0-9-]+\\s+){0,2}scans(?:\\s+team)?[\\W_]*$',
     '^\\W*(pd|studios?|staff|credits?|links?)\\W*$',
     '^\\W*(translat(or|ors|ion)|proofread(er|ing)?|typeset(ter|ting)?|clean(er|ing)?|redraw(er|ing)?|quality check(er)?|editors?|raw provider|cleaner\\/redrawer)\\W*$',
     '\\bUCI\\s*:',
@@ -70,24 +76,57 @@ export function isPromoLine(l: TextLine): boolean {
   return KO_CREDIT_RE.test(ko);
 }
 
+const CORNER_CAPTION_RE = /^[\W]*(?:you\s+)?can\s+read\s+(?:the\s+|this\s+)?chapter/i;
+
 /**
- * Credit and promo pages among the first 3 and last 5: a page with two or more promo lines, or
+ * True when `l` is a small caption line stacked directly on a small site-URL watermark badge
+ * (e.g. "You can read the chapter on:" over "EN-THUNDERSCANS.COM"). Such a corner watermark badge
+ * is stamped on story pages and blurred in video shots — it must not mark a whole page or story
+ * panel as credits.
+ */
+function isSmallWatermarkCompanion(l: TextLine, all: TextLine[], width: number): boolean {
+  const h = l.y1 - l.y0;
+  if (h >= 0.06 * width) return false;
+  if (l.kind === 'watermark' && (l.why.startsWith('part of a site banner') || l.why.startsWith('small lettering in a site banner'))) {
+    return true;
+  }
+  if (!CORNER_CAPTION_RE.test(l.read)) return false;
+  return all.some((m) => {
+    if (m === l || m.kind !== 'watermark' || m.y1 - m.y0 >= 0.06 * width) return false;
+    const gap = Math.max(m.y0 - l.y1, l.y0 - m.y1);
+    const cols = Math.min(m.x1, l.x1) - Math.max(m.x0, l.x0);
+    return gap >= -6 && gap <= 1.5 * Math.max(h, m.y1 - m.y0) && cols >= 0.4 * Math.min(m.x1 - m.x0, l.x1 - l.x0);
+  });
+}
+
+/** Promo lines that actually indicate a credit/promo page or panel (excluding small glued corner-badge captions). */
+function distinctPromoLines(lines: TextLine[], width: number): TextLine[] {
+  return lines.filter((l) => isPromoLine(l) && !isSmallWatermarkCompanion(l, lines, width));
+}
+
+/**
+ * Credit and promo pages among the first 3 and last 5 (bounded in strip height so long stitched
+ * pages do not sweep the middle of the chapter): a page with two or more distinct promo lines, or
  * one large site line (a banner). Promo comes last in a chapter (first at the start), so every
  * page after the last such page at the end, and before the first one at the start, goes too.
  */
 export function findCreditPages(pages: PageInfo[], lines: TextLine[], width: number): number[] {
+  if (!pages.length) return [];
+  const stripH = pages[pages.length - 1].y1;
+  const maxHeadY = Math.max(pages[0].y1, 18 * width);
+  const minTailY = Math.min(pages[pages.length - 1].y0, stripH - 24 * width);
   const isCredit = (p: PageInfo) => {
     const onPage = lines.filter((l) => l.y0 >= p.y0 && l.y1 <= p.y1 + 4);
-    const promo = onPage.filter(isPromoLine);
+    const promo = distinctPromoLines(onPage, width);
     const large = promo.some((l) => l.kind === 'watermark' && l.y1 - l.y0 >= 0.08 * width);
     return promo.length >= 2 || large;
   };
   const out = new Set<number>();
-  const head = pages.slice(0, Math.min(HEAD_PAGES, pages.length));
+  const head = pages.slice(0, Math.min(HEAD_PAGES, pages.length)).filter((p, i) => i === 0 || p.y0 < maxHeadY);
   const lastHead = head.map(isCredit).lastIndexOf(true);
   for (let i = 0; i <= lastHead; i++) out.add(head[i].index);
   const tailStart = Math.max(head.length, pages.length - TAIL_PAGES);
-  const tail = pages.slice(tailStart);
+  const tail = pages.slice(tailStart).filter((p, i, arr) => i === arr.length - 1 || p.y1 > minTailY);
   const firstTail = tail.map(isCredit).indexOf(true);
   if (firstTail >= 0) for (const p of tail.slice(firstTail)) out.add(p.index);
   return [...out].sort((a, b) => a - b);
@@ -98,7 +137,8 @@ export function findCreditPages(pages: PageInfo[], lines: TextLine[], width: num
  * on the same page as the promo, so reading order decides: at the start of the chapter, every
  * panel up to the last one holding a promo line; at the end, every panel from the first one
  * holding a promo line, except panels with a speech balloon and no promo line (story dialogue
- * between promo lines). A credit page without any promo panel is left out whole.
+ * between promo lines). A single small corner watermark stamped on a story panel does not mark
+ * that panel as credits. A credit page without any promo panel is left out whole.
  */
 export function creditPanels(
   panels: Panel[],
@@ -107,6 +147,7 @@ export function creditPanels(
   lines: TextLine[],
   blocks: TextBlock[] = [],
 ): Panel[] {
+  const width = pages[0]?.width ?? 800;
   const headPages = new Set(creditPages.filter((i) => pages.findIndex((p) => p.index === i) < HEAD_PAGES));
   const onPages = (p: Panel, set: Set<number>) =>
     pages
@@ -117,22 +158,37 @@ export function creditPanels(
   // pixels past the panel's content rows.
   const centreIn = (r: { y0: number; y1: number }, p: Panel) => (r.y0 + r.y1) / 2 >= p.contentY0 && (r.y0 + r.y1) / 2 < p.contentY1;
   const inside = (p: Panel) => lines.filter((l) => centreIn(l, p));
-  const hasPromo = (p: Panel) => inside(p).some(isPromoLine);
+  const panelPromos = (p: Panel) => distinctPromoLines(inside(p), width);
+  // A single small site watermark badge stamped onto a story panel (blurred in video shots) is not
+  // a promo/credits banner unless it is a large banner or accompanied by real promo wording.
+  const hasPromo = (p: Panel) => {
+    const promos = panelPromos(p);
+    if (!promos.length) return false;
+    if (promos.length >= 2) return true;
+    const only = promos[0];
+    if (only.kind === 'watermark' && only.y1 - only.y0 < 0.06 * width) return false;
+    return true;
+  };
   // The page holding most of a panel: does it carry promo lines of its own (not only follow one)?
   const mainPage = (p: Panel) =>
     pages.reduce((a, b) =>
       Math.min(b.y1, p.contentY1) - Math.max(b.y0, p.contentY0) > Math.min(a.y1, p.contentY1) - Math.max(a.y0, p.contentY0) ? b : a,
     );
-  const promoPage = (pg: PageInfo) => lines.filter((l) => l.y0 >= pg.y0 && l.y1 <= pg.y1 + 4 && isPromoLine(l)).length >= 2;
-  // Story dialogue swept in after the end promo starts: a balloon, no promo line, on a page that
-  // has none of its own (a catalog title box on a promo page is not story).
+  const promoPage = (pg: PageInfo) => {
+    const onPage = lines.filter((l) => l.y0 >= pg.y0 && l.y1 <= pg.y1 + 4);
+    const promos = distinctPromoLines(onPage, width);
+    return promos.length >= 2 || promos.some((l) => l.kind === 'watermark' && l.y1 - l.y0 >= 0.08 * width);
+  };
+  // Story dialogue or a story system window swept in after the end promo starts: a balloon or
+  // system window with no promo line, on a page that has none of its own (a catalog title box on a
+  // promo page is not story).
   const storyBalloon = (p: Panel) =>
     !hasPromo(p) &&
     !promoPage(mainPage(p)) &&
-    blocks.some((b) => b.bubble !== null && centreIn(b.text, p));
+    (p.role === 'system_window' || blocks.some((b) => b.bubble !== null && centreIn(b.text, p)));
   // A promo panel can sit mostly on the page next to the credit page ("check out our other works").
   const touches = (p: Panel, set: Set<number>) => pages.some((pg) => set.has(pg.index) && p.contentY1 > pg.y0 && p.contentY0 < pg.y1);
-  const promoPanel = (p: Panel, set: Set<number>) => touches(p, set) && inside(p).filter(isPromoLine).length >= 2;
+  const promoPanel = (p: Panel, set: Set<number>) => touches(p, set) && panelPromos(p).length >= 2;
   const near = (p: Panel, set: Set<number>) => onPages(p, set) || promoPanel(p, set);
 
   const out: Panel[] = [];

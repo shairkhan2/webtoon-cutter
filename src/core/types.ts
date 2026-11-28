@@ -43,11 +43,13 @@ export interface Detection extends Rect {
 /**
  * One OCR line after classification.
  * - text: dialogue or narration (reads as English words). Protected and kept out of video.
+ * - system: manhwa/webtoon system window lettering (status, quest, notification, skill, item UI).
+ *   Protected from reader cuts and routed through the system-window video path instead of dialogue limits.
  * - sfx: sound-effect lettering drawn into the art (Korean, or very large). Part of the art.
  * - watermark: site name, URL, credit, or lettering repeated on several pages.
  * - noise: the detector fired but nothing is readable (face strokes, hair, texture). Ignored.
  */
-export type TextLineKind = 'text' | 'sfx' | 'watermark' | 'noise';
+export type TextLineKind = 'text' | 'system' | 'sfx' | 'watermark' | 'noise';
 
 export interface TextLine extends Rect {
   score: number;
@@ -76,6 +78,23 @@ export interface TextBlock {
   text: Rect; // union of the lines
   bubble: Rect | null; // traced balloon interior + outline, when the balloon is enclosed
   zone: Rect; // protected area: bubble, or padded text when no enclosed balloon was found
+  /**
+   * Extended balloon extent for video shot planning only (starburst/spiky flash balloons,
+   * oversized or single-side-bleeding balloons that `traceRegion` leaves open so reader cuts stay
+   * unchanged). Undefined when `zone` already encloses the balloon.
+   */
+  shotZone?: Rect;
+}
+
+/** A manhwa/webtoon RPG system window (status, quest, notification, skill, item popup). */
+export interface SystemWindow {
+  id: number;
+  lines: number[]; // indices into the text line list
+  text: Rect; // union of the lines
+  frame: Rect | null; // detected rectangular UI window border, when found
+  zone: Rect; // protected window area: frame, or padded text when no border was traced
+  score: number; // combined confidence from text, visual and layout cues (0..1)
+  why: string; // summary of the cues that identified it as a system window
 }
 
 /** A straight panel border that spans the strip width. y is given at x = 0 and x = width. */
@@ -92,8 +111,12 @@ export interface Interval {
 }
 
 export type CutKind = 'start' | 'end' | 'gutter' | 'border' | 'split';
-/** credits = scanlation credit or promo page: excluded from reader and video. */
-export type PanelRole = 'art' | 'art_text' | 'text' | 'decor' | 'credits';
+/**
+ * Panel content role.
+ * - system_window: standalone manhwa/webtoon system window panel (video-eligible via the system-window path).
+ * - credits: scanlation credit or promo page: excluded from reader and video.
+ */
+export type PanelRole = 'art' | 'art_text' | 'system_window' | 'text' | 'decor' | 'credits';
 
 export interface Panel {
   id: string;
@@ -110,12 +133,14 @@ export interface Panel {
   heads: number;
   persons: number;
   textBlocks: number;
+  /** Detected system windows inside this panel. */
+  systemWindows?: number;
   artFrac: number;
   pages: number[];
   tall: boolean;
   /** Video shots cut from this panel, in reading order. */
   shotIds: string[];
-  /** Why an art panel has no video shot. */
+  /** Why an art or system-window panel has no video shot. */
   videoSkip?: ShotReject;
 }
 
@@ -139,9 +164,10 @@ export type ShotReject =
 /**
  * What makes the shot worth showing.
  * face: a whole face · body: a body without a usable face (back view, action) ·
- * detail: drawn objects, hands, rooms, scenery · effect: magic, explosions, glow (no line art)
+ * detail: drawn objects, hands, rooms, scenery · effect: magic, explosions, glow (no line art) ·
+ * system_window: manhwa/webtoon RPG system window (status, quest, skill, notification popup)
  */
-export type ShotFocus = 'face' | 'body' | 'detail' | 'effect';
+export type ShotFocus = 'face' | 'body' | 'detail' | 'effect' | 'system_window';
 /** Film shot size for people, from where the bottom edge sits relative to the chin. */
 export type ShotFraming = 'close_up' | 'medium_close' | 'medium' | 'full' | 'wide';
 
@@ -221,6 +247,7 @@ export interface Manifest {
   detections: Detection[];
   textLines: TextLine[];
   textBlocks: TextBlock[];
+  systemWindows?: SystemWindow[];
   gutters: Interval[];
   frameLines: FrameLine[];
   panels: Panel[];

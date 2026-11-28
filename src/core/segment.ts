@@ -1,8 +1,8 @@
 import { config } from './config.ts';
 import { findFrameLines } from './frames.ts';
-import { overlapY, runs } from './geometry.ts';
+import { area, intersect, overlapY, runs } from './geometry.ts';
 import type { CellMap, RowStats } from './rows.ts';
-import type { CutKind, Detection, FrameLine, Interval, PageInfo, Panel, PanelRole, Rect, TextBlock } from './types.ts';
+import type { CutKind, Detection, FrameLine, Interval, PageInfo, Panel, PanelRole, Rect, SystemWindow, TextBlock, TextLine } from './types.ts';
 
 export interface SegmentInput {
   width: number;
@@ -13,8 +13,11 @@ export interface SegmentInput {
   rows: RowStats;
   cells: CellMap;
   heads: Detection[];
+  faces?: Detection[];
   persons: Detection[];
   blocks: TextBlock[];
+  lines?: TextLine[];
+  systemWindows?: SystemWindow[];
   pages: PageInfo[];
 }
 
@@ -30,6 +33,7 @@ export interface PieceStats {
   heads: number;
   persons: number;
   textBlocks: number;
+  systemWindows: number;
   artFrac: number;
 }
 
@@ -37,6 +41,9 @@ export interface PieceStats {
 export class Protection {
   readonly zone: Uint8Array; // dialogue zones: never cut, even on empty rows
   readonly head: Uint8Array;
+  readonly face: Uint8Array;
+  /** Stricter protection for artificial height splits (splitTall): unshrunk heads/faces + chin margin + UI displays. */
+  readonly splitAvoid: Uint8Array;
   readonly personCore: Uint8Array;
   readonly personSoft: Uint8Array;
   readonly textCells: Uint8Array;
@@ -45,24 +52,53 @@ export class Protection {
 
   constructor(input: SegmentInput) {
     this.input = input;
-    const { height, heads, persons, blocks, cells } = input;
+    const { width, height, heads, persons, blocks, cells } = input;
+    const faces = input.faces ?? [];
+    const lines = input.lines ?? [];
+    const systemWindows = input.systemWindows ?? [];
     this.zone = new Uint8Array(height);
     this.head = new Uint8Array(height);
+    this.face = new Uint8Array(height);
+    this.splitAvoid = new Uint8Array(height);
     this.personCore = new Uint8Array(height);
     this.personSoft = new Uint8Array(height);
     for (const b of blocks) this.zone.fill(1, b.zone.y0, b.zone.y1);
+    for (const sw of systemWindows) this.zone.fill(1, sw.zone.y0, sw.zone.y1);
     for (const h of heads) {
-      const s = Math.round(0.1 * (h.y1 - h.y0));
-      this.head.fill(1, h.y0 + s, h.y1 - s);
+      const hh = h.y1 - h.y0;
+      const s = Math.round(0.1 * hh);
+      this.head.fill(1, Math.max(0, h.y0 + s), Math.min(height, h.y1 - s));
+      // Artificial height splits must never slice through an unshrunk head or an extreme close-up's
+      // mouth/jaw immediately below YOLO's head box.
+      const chinPad = Math.round((hh >= 0.55 * width ? 0.28 : 0.12) * hh);
+      this.splitAvoid.fill(1, Math.max(0, Math.floor(h.y0)), Math.min(height, Math.ceil(h.y1 + chinPad)));
+    }
+    for (const f of faces) {
+      const fh = f.y1 - f.y0;
+      const topS = Math.round(0.1 * fh);
+      const botS = Math.round(0.15 * fh);
+      this.face.fill(1, Math.max(0, f.y0 + topS), Math.min(height, f.y1 - botS));
+      const chinPad = Math.round(0.15 * fh);
+      this.splitAvoid.fill(1, Math.max(0, Math.floor(f.y0)), Math.min(height, Math.ceil(f.y1 + chinPad)));
+    }
+    // Keep crisp numeric UI screens (phone bank balances, stats, meters) whole during height splits.
+    for (const l of lines) {
+      if (l.kind === 'noise' && l.readConf >= 0.8 && /\d{2,}/.test(l.read)) {
+        const pad = Math.round(0.25 * width);
+        this.splitAvoid.fill(1, Math.max(0, Math.floor(l.y0 - pad)), Math.min(height, Math.ceil(l.y1 + pad)));
+      }
     }
     for (const p of persons) {
       const s = Math.round(config.panels.personSoftEdge * (p.y1 - p.y0));
       this.personSoft.fill(1, p.y0, p.y1);
       this.personCore.fill(1, p.y0 + s, p.y1 - s);
+      // Artificial height splits should avoid slicing into any person's top/bottom edges (e.g. a
+      // bowing figure's neck or shoulders) when a clean gap exists elsewhere.
+      const pad = Math.round(0.06 * (p.y1 - p.y0));
+      this.splitAvoid.fill(1, Math.max(0, Math.floor(p.y0 - pad)), Math.min(height, Math.ceil(p.y1 + pad)));
     }
     this.textCells = new Uint8Array(cells.cols * cells.rows);
-    for (const b of blocks) {
-      const z = b.zone;
+    for (const z of [...blocks.map((b) => b.zone), ...systemWindows.map((sw) => sw.zone)]) {
       for (let cy = Math.floor(z.y0 / cells.size); cy < Math.ceil(z.y1 / cells.size) && cy < cells.rows; cy++) {
         for (let cx = Math.floor(z.x0 / cells.size); cx < Math.ceil(z.x1 / cells.size) && cx < cells.cols; cx++) {
           this.textCells[cy * cells.cols + cx] = 1;
@@ -84,7 +120,7 @@ export class Protection {
    */
   cutOk(y: number): boolean {
     if (y <= 0 || y >= this.input.height) return true;
-    return !this.zone[y] && !this.head[y] && !this.personCore[y];
+    return !this.zone[y] && !this.head[y] && !this.face[y] && !this.personCore[y];
   }
 
   detailAround(y: number, r = 6): number {
@@ -103,11 +139,16 @@ export interface Segmentation {
 
 export function segment(input: SegmentInput): Segmentation {
   const { width, height, rows, blocks } = input;
+  const systemWindows = input.systemWindows ?? [];
   const p = config.panels;
 
-  // 1. Gutters: empty full-width rows, except between the lines of a dialogue block.
+  // 1. Gutters: empty full-width rows, except between the lines of a dialogue block or inside a system window.
   const textRows = new Uint8Array(height);
   for (const b of blocks) textRows.fill(1, b.text.y0, b.text.y1);
+  for (const sw of systemWindows) {
+    const r = sw.frame ?? sw.text;
+    textRows.fill(1, r.y0, r.y1);
+  }
   const gutterMask = new Uint8Array(height);
   for (let y = 0; y < height; y++) gutterMask[y] = rows.flat[y] && !textRows[y] ? 1 : 0;
   // A flat full-width band is not always a gutter. Inside one picture it can be a smooth band of
@@ -146,23 +187,31 @@ export function segment(input: SegmentInput): Segmentation {
   for (const piece of pieces) {
     const cuts: number[] = [];
     const pieceBlocks = blocks.filter((b) => b.zone.y1 > piece.y0 && b.zone.y0 < piece.y1);
-    const occluders = pieceBlocks.map((b) => b.zone);
+    const pieceWindows = systemWindows.filter((sw) => sw.zone.y1 > piece.y0 && sw.zone.y0 < piece.y1);
+    const occluders = [...pieceBlocks.map((b) => b.zone), ...pieceWindows.map((sw) => sw.zone)];
     for (const line of findFrameLines(input.gray, width, piece, occluders)) {
       const band = { y0: Math.min(line.yLeft, line.yRight) - 2, y1: Math.max(line.yLeft, line.yRight) + 3 };
+      const midY = (line.yLeft + line.yRight) / 2;
+      // When a strong person box spans well across a candidate line (head/upper body above, torso/legs
+      // below), background counters/desks/horizons can mimic weak frame lines. Only allow cutting
+      // through a spanning person when the border is near-unbroken or clearly bounds a white/black gutter.
+      const spansPerson = input.persons.some(
+        (pr) => pr.score >= 0.55 && pr.y0 < midY - 0.12 * width && pr.y1 > midY + 0.12 * width,
+      );
+      if (spansPerson && !strongBorderAcrossPerson(input.gray, width, height, line)) continue;
       const ext = Math.round(0.03 * width);
       const lo = Math.max(piece.y0 + minSide, band.y0 - ext);
       const hi = Math.min(piece.y1 - minSide, band.y1 + ext);
       const mid = (band.y0 + band.y1) / 2;
       const reach = (band.y1 - band.y0) / 2 + ext;
-      // First a row clear of every balloon. Failing that, a row through a balloon drawn across the
-      // border, clear of its lettering: the border is the artist's cut, and the lettering stays
-      // whole in one panel.
+      // First a row clear of every balloon and system window. Failing that, a row through a balloon
+      // drawn across the border, clear of its lettering (system window frames are never cut).
       let best = -1;
-      for (const dialogue of [(y: number) => protection.zone[y] > 0, dialogueAtBorder(pieceBlocks, line, width)]) {
+      for (const dialogue of [(y: number) => protection.zone[y] > 0, dialogueAtBorder(pieceBlocks, pieceWindows, line, width)]) {
         let bestCost = Infinity;
         for (let y = Math.ceil(lo); y <= hi; y++) {
           const inBand = y >= band.y0 && y < band.y1;
-          if (dialogue(y) || protection.head[y] || (!inBand && protection.personCore[y])) continue;
+          if (dialogue(y) || protection.head[y] || protection.face[y] || (!inBand && protection.personCore[y])) continue;
           const cost = protection.detailAround(y, 3) + (0.5 * Math.abs(y - mid)) / Math.max(1, reach);
           if (cost < bestCost) {
             bestCost = cost;
@@ -219,11 +268,12 @@ export function segment(input: SegmentInput): Segmentation {
     i--;
   }
 
-  // 5. Oversize art: split at the quietest safe rows. Protected subjects stay whole.
+  // 5. Oversize art or multi-window strips: split at the quietest safe rows. Protected subjects stay whole.
   const final: Piece[] = [];
   for (const [i, pc] of pieces.entries()) {
-    if (stats[i].role === 'art' || stats[i].role === 'art_text') final.push(...splitTall(pc, protection, width));
-    else final.push(pc);
+    if (stats[i].role === 'art' || stats[i].role === 'art_text' || stats[i].role === 'system_window') {
+      final.push(...splitTall(pc, protection, width));
+    } else final.push(pc);
   }
   return {
     gutters,
@@ -234,20 +284,55 @@ export function segment(input: SegmentInput): Segmentation {
 }
 
 /**
- * Rows a border cut may not take when no row near the line is clear of balloons: the lettering of
- * each balloon the border runs through (plus `borderLetteringClear`), and the whole of every other
- * dialogue zone.
+ * True when a candidate frame border that crosses a detected person is unmistakable: either
+ * near-unbroken along the full width, or bounded on at least one side by a clear white/black
+ * panel gutter. Rejects interior architectural lines (counters, desks, horizons) occluded by a
+ * foreground character.
  */
-function dialogueAtBorder(blocks: TextBlock[], line: FrameLine, width: number): (y: number) => boolean {
+function strongBorderAcrossPerson(gray: Uint8Array, width: number, height: number, line: FrameLine): boolean {
+  if (line.kind === 'stroke' && line.score >= 0.86) return true;
+  if (line.kind === 'edge' && line.score >= 0.88) return true;
+  const slope = (line.yRight - line.yLeft) / width;
+  let upWB = 0;
+  let dnWB = 0;
+  let n = 0;
+  for (let x = 8; x < width - 8; x += 6) {
+    const yc = Math.round(line.yLeft + slope * x);
+    if (yc - 24 < 0 || yc + 24 >= height) continue;
+    n++;
+    let u = 0;
+    let d = 0;
+    for (let t = 10; t <= 22; t += 4) {
+      u += gray[(yc - t) * width + x];
+      d += gray[(yc + t) * width + x];
+    }
+    u /= 4;
+    d /= 4;
+    if (u >= 232 || u <= 28) upWB++;
+    if (d >= 232 || d <= 28) dnWB++;
+  }
+  const maxWB = n ? Math.max(upWB, dnWB) / n : 0;
+  return (maxWB >= 0.58 && line.score >= 0.78) || (maxWB >= 0.75 && line.score >= 0.72);
+}
+
+/**
+ * Rows a border cut may not take when no row near the line is clear of balloons: the lettering of
+ * each balloon the border runs through (plus `borderLetteringClear`), the whole of every other
+ * dialogue zone, and every system window zone.
+ */
+function dialogueAtBorder(blocks: TextBlock[], systemWindows: SystemWindow[], line: FrameLine, width: number): (y: number) => boolean {
   const clear = config.panels.borderLetteringClear * width;
   const lineAt = (x: number) => line.yLeft + ((line.yRight - line.yLeft) * x) / width;
-  const kept = blocks.map((b) => {
-    const z = b.zone;
-    const top = Math.min(lineAt(z.x0), lineAt(z.x1));
-    const bottom = Math.max(lineAt(z.x0), lineAt(z.x1));
-    const across = top < z.y1 - clear && bottom > z.y0 + clear;
-    return across ? { y0: b.text.y0 - clear, y1: b.text.y1 + clear } : z;
-  });
+  const kept = [
+    ...blocks.map((b) => {
+      const z = b.zone;
+      const top = Math.min(lineAt(z.x0), lineAt(z.x1));
+      const bottom = Math.max(lineAt(z.x0), lineAt(z.x1));
+      const across = top < z.y1 - clear && bottom > z.y0 + clear;
+      return across ? { y0: b.text.y0 - clear, y1: b.text.y1 + clear } : z;
+    }),
+    ...systemWindows.map((sw) => sw.zone),
+  ];
   return (y) => kept.some((k) => y >= k.y0 && y < k.y1);
 }
 
@@ -287,16 +372,22 @@ function splitTall(pc: Piece, prot: Protection, width: number): Piece[] {
   if (pc.y1 - pc.y0 <= maxH) return [pc];
   const mid = (pc.y0 + pc.y1) / 2;
   const halfH = (pc.y1 - pc.y0) / 2;
-  let best = -1;
-  let bestCost = Infinity;
-  for (let y = pc.y0 + minSide; y <= pc.y1 - minSide; y += 2) {
-    if (!prot.cutOk(y)) continue;
-    const cost = prot.detailAround(y) + (0.35 * Math.abs(y - mid)) / halfH + (prot.personSoft[y] ? 0.3 : 0);
-    if (cost < bestCost) {
-      bestCost = cost;
-      best = y;
+  const pick = (strict: boolean) => {
+    let best = -1;
+    let bestCost = Infinity;
+    for (let y = pc.y0 + minSide; y <= pc.y1 - minSide; y += 2) {
+      if (!prot.cutOk(y)) continue;
+      if (strict && prot.splitAvoid[y]) continue;
+      const cost = prot.detailAround(y) + (0.35 * Math.abs(y - mid)) / halfH + (prot.personSoft[y] ? 0.3 : 0);
+      if (cost < bestCost) {
+        bestCost = cost;
+        best = y;
+      }
     }
-  }
+    return best;
+  };
+  let best = pick(true);
+  if (best < 0) best = pick(false);
   if (best < 0) return [pc];
   return [
     ...splitTall({ y0: pc.y0, y1: best, top: pc.top, bottom: 'split' }, prot, width),
@@ -347,14 +438,29 @@ export function classify(input: SegmentInput, prot: Protection, pc: Interval): P
     const cy = (b.text.y0 + b.text.y1) / 2;
     return cy >= pc.y0 && cy < pc.y1;
   }).length;
+  const sysWins = (input.systemWindows ?? []).filter((sw) => {
+    const cy = (sw.text.y0 + sw.text.y1) / 2;
+    return cy >= pc.y0 && cy < pc.y1;
+  });
+  const systemWindows = sysWins.length;
 
   // Scenery without people (sky, buildings, effects) counts as art when it covers enough area.
   const cellArea = cells.size * cells.size;
   const sceneArt = artFrac >= p.artFrac && art * cellArea >= p.sceneArtArea * width * width;
+  const sysArea = sysWins.reduce((s, sw) => {
+    const ov = intersect(sw.zone, full);
+    return s + (ov ? area(ov) : 0);
+  }, 0);
+  // A standalone system window (or one whose window dominates a minor glow/aura with no people)
+  // takes the dedicated 'system_window' role so it enters video eligibility directly.
+  const standaloneSystemWindow =
+    !heads && !persons && systemWindows > 0 && (!sceneArt || (sysArea >= 0.35 * width * h && sysArea >= 2 * art * cellArea));
+
   let role: PanelRole;
-  if (heads || persons || sceneArt) role = textBlocks ? 'art_text' : 'art';
+  if (standaloneSystemWindow) role = 'system_window';
+  else if (heads || persons || sceneArt) role = textBlocks ? 'art_text' : 'art';
   else role = textBlocks ? 'text' : 'decor';
-  return { role, heads, persons, textBlocks, artFrac: Math.round(artFrac * 1000) / 1000 };
+  return { role, heads, persons, textBlocks, systemWindows, artFrac: Math.round(artFrac * 1000) / 1000 };
 }
 
 /** Turn pieces into reader panels, keeping a little gutter around each one. */
@@ -391,6 +497,7 @@ export function buildPanels(seg: Segmentation, pages: PageInfo[], width: number,
       heads: pc.heads,
       persons: pc.persons,
       textBlocks: pc.textBlocks,
+      systemWindows: pc.systemWindows,
       artFrac: pc.artFrac,
       pages: pages.filter((pg) => pg.y0 < y1 && pg.y1 > y0).map((pg) => pg.index),
       tall: y1 - y0 > config.panels.maxHeight * width,

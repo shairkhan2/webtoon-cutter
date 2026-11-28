@@ -74,12 +74,12 @@ function printSummary(m: Manifest) {
   const c = m.counts;
   const k = m.checks;
   console.log(
-    `panels ${c.panels} (art ${c.art}, art+text ${c.artText}, text ${c.text}, decor ${c.decor}, credits ${c.credits}) | ` +
-      `shots ${c.shots} (A ${c.shotsA}, B ${c.shotsB}, pans ${c.shotsPan}, text-free ${c.shotsTextFree}) | art panels without shots ${c.artPanelsWithoutShots}`,
+    `panels ${c.panels} (art ${c.art}, art+text ${c.artText}${c.systemWindow ? `, system ${c.systemWindow}` : ''}, text ${c.text}, decor ${c.decor}, credits ${c.credits}) | ` +
+      `shots ${c.shots} (A ${c.shotsA}, B ${c.shotsB}${c.shotsSystemWindow ? `, system ${c.shotsSystemWindow}` : ''}, pans ${c.shotsPan}, text-free ${c.shotsTextFree}) | art panels without shots ${c.artPanelsWithoutShots}`,
   );
   console.log(
     `cuts: border ${c.borderCuts}, split ${c.splitCuts}, tall panels ${c.tallPanels} | faces ${c.faces}, heads ${c.heads} | ` +
-      `lines: dialogue ${c.textLines}, sfx ${c.sfxLines}, watermark ${c.watermarkLines}, noise ${c.noiseLines}`,
+      `lines: dialogue ${c.textLines}${c.systemLines ? `, system ${c.systemLines}` : ''}, sfx ${c.sfxLines}, watermark ${c.watermarkLines}, noise ${c.noiseLines}`,
   );
   console.log(
     `checks: uncovered rows ${k.uncoveredRows}, cuts through heads ${k.readerCutsThroughHeads}, text ${k.readerCutsThroughText}, ` +

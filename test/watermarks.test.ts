@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { LineReading } from '../src/core/detect/reader.ts';
 import { smallSiteLines } from '../src/core/text.ts';
 import type { Detection, Rect, TextLine } from '../src/core/types.ts';
-import { bannerGlue, blurMarks } from '../src/core/watermarks.ts';
+import { bannerGlue, blurMarks, expandBadgeEmblems } from '../src/core/watermarks.ts';
 
 /** A white image with black vertical strokes (letters) inside `r`. */
 function lettered(w: number, h: number, r: Rect): Buffer {
@@ -35,6 +35,52 @@ describe('watermark blur', () => {
     expect(px(img, w, 215, 60)).toBe(px(before, w, 215, 60));
     expect(px(img, w, 150, 40)).toBe(px(before, w, 150, 40));
     expect(px(img, w, 90, 60)).toBe(px(before, w, 90, 60));
+  });
+
+  it('expands a corner watermark to cover an attached chromatic logo emblem but ignores plain art and faces', () => {
+    const w = 800;
+    const h = 160;
+    const img = Buffer.alloc(w * h * 3, 240); // bright plain background
+    const mark = { x0: 96, y0: 80, x1: 310, y1: 120 };
+    // Dark URL pill background inside `mark` (like ThunderScans/Flame/Vortex/Drake/Mist badges).
+    for (let y = mark.y0; y < mark.y1; y++) {
+      for (let x = mark.x0; x < mark.x1; x++) {
+        const i = (y * w + x) * 3;
+        img[i] = 28;
+        img[i + 1] = 24;
+        img[i + 2] = 36;
+      }
+    }
+    // Plain white background beside the dark pill -> no expansion.
+    expect(expandBadgeEmblems(img, w, h, [mark], w)).toEqual([mark]);
+    // Draw a purple hexagon-like emblem directly left of the watermark (x=10..88, y=70..130).
+    for (let y = 70; y < 130; y++) {
+      for (let x = 10; x < 88; x++) {
+        const i = (y * w + x) * 3;
+        img[i] = 170;
+        img[i + 1] = 20;
+        img[i + 2] = 210;
+      }
+    }
+    const expanded = expandBadgeEmblems(img, w, h, [mark], w);
+    expect(expanded.length).toBeGreaterThan(1);
+    const emblem = expanded[expanded.length - 1];
+    expect(emblem.x0).toBe(0); // snaps edge-hugging emblem cleanly to strip edge
+    expect(emblem.x1).toBeGreaterThanOrEqual(88);
+
+    // Warm chromatic art background + faint translucent stamp next to a face must NEVER expand onto the face.
+    const warm = Buffer.alloc(w * h * 3);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 3;
+        warm[i] = 185;
+        warm[i + 1] = 115;
+        warm[i + 2] = 95;
+      }
+    }
+    const stamp = { x0: 654, y0: 60, x1: 788, y1: 110 };
+    const face = { x0: 313, y0: 20, x1: 585, y1: 150 };
+    expect(expandBadgeEmblems(warm, w, h, [stamp], w, [face])).toEqual([stamp]);
   });
 });
 

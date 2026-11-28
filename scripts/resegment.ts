@@ -44,6 +44,7 @@ for (const ch of listChapters().filter((c) => which === 'all' || c.id === which)
     rows,
     cells,
     heads: m.detections.filter((d) => d.kind === 'head'),
+    faces: m.detections.filter((d) => d.kind === 'face'),
     persons: m.detections.filter((d) => d.kind === 'person'),
     blocks: m.textBlocks,
     pages: strip.pages,

@@ -37,6 +37,7 @@ for (const ch of chapters) {
     heads: m.detections.filter((d) => d.kind === 'head'),
     persons: m.detections.filter((d) => d.kind === 'person'),
     blocks: m.textBlocks,
+    systemWindows: m.systemWindows ?? [],
     lines: m.textLines,
     frameLines: m.frameLines,
     pages: m.pages,

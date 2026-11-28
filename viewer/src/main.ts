@@ -20,14 +20,14 @@ interface ChapterItem {
 }
 
 type LayerKey = 'seams' | 'boxes' | 'text' | 'frames' | 'cuts' | 'shots' | 'labels';
-type ReaderFilter = 'all' | 'art' | 'text' | 'novideo';
-type ShotFilter = 'all' | 'A' | 'B';
+type ReaderFilter = 'all' | 'art' | 'system' | 'text' | 'novideo';
+type ShotFilter = 'all' | 'A' | 'B' | 'system';
 
 const LAYERS: { key: LayerKey; label: string; color: string; title: string }[] = [
-  { key: 'cuts', label: 'Reader cuts', color: '#10b981', title: 'Panel bounds. Green = art, orange = dialogue only, gray = decor or credits.' },
-  { key: 'shots', label: 'Video shots', color: '#22d3ee', title: 'Cyan dashed = people shot (A), yellow dashed = b-roll (B). The dot is the focus point.' },
+  { key: 'cuts', label: 'Reader cuts', color: '#10b981', title: 'Panel bounds. Green = art, sky blue = system window, orange = dialogue only, gray = decor or credits.' },
+  { key: 'shots', label: 'Video shots', color: '#22d3ee', title: 'Cyan dashed = people shot (A), sky blue dashed = system window (B), yellow dashed = b-roll (B). The dot is the focus point.' },
   { key: 'boxes', label: 'Heads / faces / bodies', color: '#ef4444', title: 'Red = head (with hair), orange = face, green dashed = person.' },
-  { key: 'text', label: 'Dialogue / SFX', color: '#e040fb', title: 'Magenta = protected dialogue zone, yellow = sound effect, gray = watermark or credit, gray dashed = unreadable (ignored). Hover a box to see what it reads.' },
+  { key: 'text', label: 'Dialogue / System / SFX', color: '#e040fb', title: 'Magenta = protected dialogue zone, sky blue = system window, yellow = sound effect, gray = watermark or credit, gray dashed = unreadable (ignored). Hover a box to see what it reads.' },
   { key: 'frames', label: 'Frame borders', color: '#3b82f6', title: 'Verified borders between touching panels.' },
   { key: 'seams', label: 'Page seams', color: '#f43f5e', title: 'Where CBZ page images were stitched.' },
   { key: 'labels', label: 'Labels', color: '#ffffff', title: 'Your labelled cuts. Red = the cutter missed it. Orange marker = the cutter cut where you did not.' },
@@ -104,6 +104,7 @@ const state = {
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const pad3 = (n: number) => String(n).padStart(3, '0');
 const isArt = (p: Panel) => p.role === 'art' || p.role === 'art_text';
+const isVideoEligible = (p: Panel) => isArt(p) || p.role === 'system_window';
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -301,11 +302,16 @@ function renderScore(): void {
   const k = m.checks;
   const zeroOk = (v: number, bad = 'bad') => (v === 0 ? 'ok' : bad);
   const b = state.bench;
+  const sysPanels = c.systemWindow ?? 0;
+  const sysShots = c.shotsSystemWindow ?? 0;
+  const eligibleTotal = c.art + c.artText + sysPanels;
+  const eligibleWithShots = c.artPanelsWithShots + (c.systemWindowPanelsWithShots ?? 0);
+  const eligibleWithoutShots = c.artPanelsWithoutShots + (c.systemWindowPanelsWithoutShots ?? 0);
   el.score.innerHTML = [
     pill('Time', `${m.timings.total_s}s`, '', JSON.stringify(m.timings)),
-    pill('Panels', c.panels, '', `${c.art} art, ${c.artText} art with dialogue, ${c.text} dialogue only, ${c.decor} decor, ${c.credits} credits`),
-    pill('Shots', `${c.shots} (A ${c.shotsA} · B ${c.shotsB})`, 'ok', 'A = people shots, B = b-roll (scenery, objects, effects). Lane 3 filters them; shots.json has every tag.'),
-    pill('Art panels without a shot', c.artPanelsWithoutShots, c.artPanelsWithoutShots ? 'warn' : 'ok', 'Art panels where no frame passes the rules. Lane 2 filter "Art, no shot" lists them with the reason.'),
+    pill('Panels', c.panels, '', `${c.art} art, ${c.artText} art with dialogue${sysPanels ? `, ${sysPanels} system window` : ''}, ${c.text} dialogue only, ${c.decor} decor, ${c.credits} credits`),
+    pill('Shots', `${c.shots} (A ${c.shotsA} · B ${c.shotsB}${sysShots ? ` · sys ${sysShots}` : ''})`, 'ok', 'A = people shots, B = b-roll and system windows. Lane 3 filters them; shots.json has every tag.'),
+    pill('Eligible panels without a shot', eligibleWithoutShots, eligibleWithoutShots ? 'warn' : 'ok', 'Art or system-window panels where no frame passes the rules. Lane 2 filter "No shot" lists them with the reason.'),
     pill('Uncovered rows', k.uncoveredRows, zeroOk(k.uncoveredRows), 'Rows with visible content that are in no reader panel.'),
     pill('Cuts through heads', k.readerCutsThroughHeads, zeroOk(k.readerCutsThroughHeads), 'Reader cuts on a non-empty row inside a detected head box.'),
     pill('Cuts through text', k.readerCutsThroughText, zeroOk(k.readerCutsThroughText), 'Reader cuts through a dialogue line.'),
@@ -317,8 +323,8 @@ function renderScore(): void {
       : pill('Benchmark', 'no labels', 'bench', 'Turn on "Label cuts" and mark the correct cuts to score this chapter.'),
   ].join('');
   el.lane1Sub.textContent = `${m.strip.width} × ${m.strip.height.toLocaleString()} px · ${m.pages.length} pages${m.skippedPages.length ? ` (${m.skippedPages.length} skipped)` : ''}`;
-  el.lane2Sub.textContent = `${c.panels} panels: ${c.art + c.artText} art, ${c.text} dialogue only${c.decor ? `, ${c.decor} decor` : ''}${c.credits ? `, ${c.credits} credits` : ''}`;
-  el.lane3Sub.textContent = `${c.shots} shots from ${c.artPanelsWithShots} of ${c.art + c.artText} art panels`;
+  el.lane2Sub.textContent = `${c.panels} panels: ${c.art + c.artText} art${sysPanels ? `, ${sysPanels} system` : ''}, ${c.text} dialogue only${c.decor ? `, ${c.decor} decor` : ''}${c.credits ? `, ${c.credits} credits` : ''}`;
+  el.lane3Sub.textContent = `${c.shots} shots from ${eligibleWithShots} of ${eligibleTotal} eligible panels`;
 }
 
 function renderToggles(): void {
@@ -362,12 +368,14 @@ function renderStrip(): void {
     .map((d) => rect(d, boxStyle[d.kind], `${d.kind} ${d.score.toFixed(2)}`))
     .join('');
   const lineStyle: Record<string, string> = {
+    system: 'stroke="#38bdf8" stroke-width="1.5"',
     sfx: 'stroke="#facc15" stroke-width="1.5"',
     watermark: 'stroke="#94a3b8" stroke-width="1.5"',
     noise: 'stroke="#94a3b8" stroke-width="1" stroke-dasharray="4,4"',
   };
   const text =
     m.textBlocks.map((b) => rect(b.zone, 'stroke="#e040fb" stroke-width="2"', b.bubble ? 'dialogue (balloon)' : 'dialogue (open text)')).join('') +
+    (m.systemWindows ?? []).map((sw) => rect(sw.zone, 'stroke="#38bdf8" stroke-width="2.5"', `system window (${sw.score}): ${sw.why}`)).join('') +
     m.textLines
       .filter((l) => l.kind !== 'text')
       .map((l) => rect(l, lineStyle[l.kind], `${l.kind}: ${l.why}`))
@@ -375,7 +383,8 @@ function renderStrip(): void {
   const frames = m.frameLines
     .map((f) => `<line x1="0" x2="${W}" y1="${f.yLeft}" y2="${f.yRight}" stroke="#3b82f6" stroke-width="3" ${ns}><title>frame ${f.kind} ${f.score}</title></line>`)
     .join('');
-  const roleColor = (p: Panel) => (p.role === 'text' ? '#f59e0b' : p.role === 'decor' || p.role === 'credits' ? '#94a3b8' : '#10b981');
+  const roleColor = (p: Panel) =>
+    p.role === 'system_window' ? '#38bdf8' : p.role === 'text' ? '#f59e0b' : p.role === 'decor' || p.role === 'credits' ? '#94a3b8' : '#10b981';
   const cuts = m.panels
     .map(
       (p) =>
@@ -386,7 +395,7 @@ function renderStrip(): void {
     .join('');
   const shots = m.shots
     .map((s) => {
-      const color = s.tier === 'A' ? '#22d3ee' : '#facc15';
+      const color = s.tier === 'A' ? '#22d3ee' : s.focus === 'system_window' ? '#38bdf8' : '#facc15';
       const inset = { x0: s.x0 + 4, x1: s.x1 - 4, y0: s.y0 + 4, y1: s.y1 - 4 };
       return (
         rect(inset, `stroke="${color}" stroke-width="2.5" stroke-dasharray="10,6"`, `${s.id} ${s.tier} ${s.focus} ${s.framing}: ${s.why}`) +
@@ -410,14 +419,16 @@ function renderStrip(): void {
 
 function readerPasses(p: Panel): boolean {
   if (state.readerFilter === 'art') return isArt(p);
+  if (state.readerFilter === 'system') return p.role === 'system_window' || (p.systemWindows ?? 0) > 0;
   if (state.readerFilter === 'text') return p.role === 'text';
-  if (state.readerFilter === 'novideo') return isArt(p) && !p.shotIds.length;
+  if (state.readerFilter === 'novideo') return isVideoEligible(p) && !p.shotIds.length;
   return true;
 }
 
 const ROLE_NAME: Record<Panel['role'], string> = {
   art: 'art',
   art_text: 'art + dialogue',
+  system_window: 'system window',
   text: 'dialogue',
   decor: 'decor',
   credits: 'credits: excluded',
@@ -433,13 +444,14 @@ function renderReader(): void {
   el.readerList.innerHTML = m.panels
     .filter(readerPasses)
     .map((p) => {
-      const shotBadge = !isArt(p)
+      const shotBadge = !isVideoEligible(p)
         ? ''
         : p.shotIds.length
           ? `<span class="badge b-video">→ ${p.shotIds.join(' ')}</span>`
           : `<span class="badge b-novideo">no shot: ${esc(SKIP_TEXT[p.videoSkip ?? 'no_focus'])}</span>`;
+      const sysBadge = isArt(p) && (p.systemWindows ?? 0) > 0 ? '<span class="badge b-system_window">system ui</span>' : '';
       return `<div class="card role-${p.role} ${p.id === state.active ? 'active' : ''}" data-id="${p.id}" data-y0="${p.y0}" data-y1="${p.y1}">
-        <div class="card-head"><span class="badges"><b>#${pad3(p.index)}</b><span class="badge b-${p.role === 'credits' ? 'decor' : p.role}">${ROLE_NAME[p.role]}</span>${shotBadge}${p.tall ? '<span class="badge b-decor">tall</span>' : ''}</span>
+        <div class="card-head"><span class="badges"><b>#${pad3(p.index)}</b><span class="badge b-${p.role === 'credits' ? 'decor' : p.role}">${ROLE_NAME[p.role]}</span>${sysBadge}${shotBadge}${p.tall ? '<span class="badge b-decor">tall</span>' : ''}</span>
           <span class="muted">${p.y1 - p.y0}px · y ${p.y0}–${p.y1}</span></div>
         <div class="img-wrap"><img loading="lazy" width="${m.strip.width}" height="${p.y1 - p.y0}" src="/files/${state.id}/reader/${p.id}.jpg?t=${t}" alt=""></div>
         <div class="card-foot"><span>pages ${p.pages.join(', ')}</span><span>top: ${p.top} · bottom: ${p.bottom}</span></div>
@@ -452,9 +464,15 @@ function shotCard(s: Shot, W: number, t: string): string {
   const sideCrop = s.x0 > 0 || s.x1 < W;
   const src = `/files/${state.id}/video/${s.file}?t=${t}`;
   const box = (s.x1 - s.x0) / (s.y1 - s.y0);
+  const tierBadge =
+    s.tier === 'A'
+      ? '<span class="badge b-art">A people</span>'
+      : s.focus === 'system_window'
+        ? '<span class="badge b-system_window">B system window</span>'
+        : '<span class="badge b-broll">B b-roll</span>';
   return `<div class="card shot ${s.panelId === state.active ? 'active' : ''}" data-id="${s.panelId}" data-shot="${s.id}" data-y0="${s.y0}" data-y1="${s.y1}" style="--src:url('${src}')">
     <div class="card-head"><span class="badges"><b>${s.id}</b><span class="muted">from #${pad3(s.panelIndex)}</span>
-      <span class="badge ${s.tier === 'A' ? 'b-art' : 'b-broll'}">${s.tier === 'A' ? 'A people' : 'B b-roll'}</span>
+      ${tierBadge}
       <span class="badge b-tag">${s.framing.replace('_', ' ')}</span>
       <span class="badge b-video" title="Box shape, width / height. 0.56 = 9:16 sweet spot (up to 7% taller, 0.53, when it shows something whole), 1.78 = 16:9. ${s.screens} screens tall at 16:9.">box ${box.toFixed(2)}</span>
       ${s.dialogueShare > 0 ? `<span class="badge b-text">balloon ${Math.round(s.dialogueShare * 100)}%</span>` : ''}
@@ -473,7 +491,13 @@ function renderShots(): void {
   }
   const t = encodeURIComponent(m.createdAt);
   el.shotList.innerHTML = m.shots
-    .filter((s) => state.shotFilter === 'all' || s.tier === state.shotFilter)
+    .filter((s) =>
+      state.shotFilter === 'all'
+        ? true
+        : state.shotFilter === 'system'
+          ? s.focus === 'system_window'
+          : s.tier === state.shotFilter,
+    )
     .map((s) => shotCard(s, m.strip.width, t))
     .join('');
 }
@@ -486,7 +510,7 @@ function renderIssues(): void {
     for (const y of state.bench?.extra ?? []) items.push({ y, text: `Extra cut (not labelled) @ ${y}` });
     for (const r of m.checks.uncoveredRuns) items.push({ y: r.y0, text: `Uncovered rows ${r.y0}–${r.y1}` });
     for (const p of m.panels) {
-      if (isArt(p) && !p.shotIds.length) items.push({ y: p.y0, text: `No shot #${pad3(p.index)}: ${SKIP_TEXT[p.videoSkip ?? 'no_focus']}` });
+      if (isVideoEligible(p) && !p.shotIds.length) items.push({ y: p.y0, text: `No shot #${pad3(p.index)}: ${SKIP_TEXT[p.videoSkip ?? 'no_focus']}` });
       if (p.tall) items.push({ y: p.y0, text: `Tall panel #${pad3(p.index)} (${p.y1 - p.y0}px)` });
     }
     for (const s of m.shots) {

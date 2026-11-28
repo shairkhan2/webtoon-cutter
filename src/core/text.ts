@@ -2,7 +2,8 @@ import { config } from './config.ts';
 import type { LineReading } from './detect/reader.ts';
 import { intersect, median, pad, union } from './geometry.ts';
 import { isCreditText, judgeLettering } from './lettering.ts';
-import type { Detection, PageInfo, Rect, Strip, TextBlock, TextLine } from './types.ts';
+import { detectSystemWindows } from './system-windows.ts';
+import type { Detection, PageInfo, Rect, Strip, SystemWindow, TextBlock, TextLine } from './types.ts';
 import { bannerGlue } from './watermarks.ts';
 
 interface LineStats {
@@ -190,7 +191,7 @@ export function traceRegion(
   height: number,
   text: Rect,
   bg: number,
-): { rect: Rect; std: number; area: number } | null {
+): { rect: Rect; std: number; area: number; bg: number; boxNonTextStd: number } | null {
   const reach = Math.max(config.text.balloonReach * width, text.y1 - text.y0);
   const roi = pad(text, reach, width, height);
   const s = 2;
@@ -250,33 +251,288 @@ export function traceRegion(
   }
   const margin = Math.round(config.text.balloonMargin * width);
   const mean = sum / n;
+  const rawRect = { x0: roi.x0 + x0 * s, y0: roi.y0 + y0 * s, x1: roi.x0 + (x1 + 1) * s, y1: roi.y0 + (y1 + 1) * s };
+  const boxNonTextStd = nonTextStd(gray, width, rawRect, text, mean);
   return {
-    rect: pad(
-      { x0: roi.x0 + x0 * s, y0: roi.y0 + y0 * s, x1: roi.x0 + (x1 + 1) * s, y1: roi.y0 + (y1 + 1) * s },
-      margin,
-      width,
-      height,
-    ),
+    rect: pad(rawRect, margin, width, height),
     std: Math.sqrt(Math.max(0, sq / n - mean * mean)),
     area: n * s * s,
+    bg,
+    boxNonTextStd,
   };
+}
+
+/**
+ * Measure actual gray spread across a traced bounding box outside the lettering itself.
+ * Flood-fill pixels are pre-filtered to |gray - bg| <= tol, so a shaded prop (e.g. a cyan paper
+ * held by fingers) can look flat on its mask while its bounding box contains heavy shading/edges.
+ */
+function nonTextStd(gray: Uint8Array, width: number, rawRect: Rect, text: Rect, fallbackMean: number): number {
+  let bN = 0;
+  let bSum = 0;
+  let bSq = 0;
+  for (let y = rawRect.y0; y < rawRect.y1; y += 4) {
+    const row = y * width;
+    const inTY = y >= text.y0 && y < text.y1;
+    for (let x = rawRect.x0; x < rawRect.x1; x += 4) {
+      if (inTY && x >= text.x0 && x < text.x1) continue;
+      const v = gray[row + x];
+      bN++;
+      bSum += v;
+      bSq += v * v;
+    }
+  }
+  const bMean = bN ? bSum / bN : fallbackMean;
+  return bN ? Math.sqrt(Math.max(0, bSq / bN - bMean * bMean)) : 0;
 }
 
 /**
  * A traced region is a balloon or caption box when it is flat (any size: "..." in a big white
  * balloon), or moderately flat and not much larger than its lettering (painted/gradient caption
- * boxes). A large shaded area around a stray OCR hit on the art fails both.
+ * boxes). A large shaded area around a stray OCR hit or diegetic prop text fails both.
  */
-export function isBalloon(region: { std: number; area: number }, text: Rect): boolean {
+export function isBalloon(region: { std: number; area: number; bg?: number; boxNonTextStd?: number }, text: Rect): boolean {
   const t = config.text;
+  // Mid-tone shaded props (e.g. a coloured paper/sign held in front of a face) leak around fingers
+  // and shadows so their bounding box has strong non-text gray variation, unlike flat narration boxes.
+  if (
+    typeof region.bg === 'number' &&
+    typeof region.boxNonTextStd === 'number' &&
+    region.bg > 45 &&
+    region.bg < 200 &&
+    region.boxNonTextStd > 26
+  ) {
+    return false;
+  }
   if (region.std <= t.balloonFlatStd) return true;
   const textArea = (text.x1 - text.x0) * (text.y1 - text.y0);
   return region.std <= t.balloonMaxStd && region.area <= t.balloonMaxAreaRatio * textArea;
 }
 
+/**
+ * Shot-planning-only extended balloon tracer for dialogue blocks where `traceRegion` returned null.
+ * Catches two common balloon styles that `traceRegion` (0.3×W, strict 4-side containment) skips:
+ * 1. Starburst / spiky flash balloons whose radiating rays reach past 0.3×W, bleed off strip side
+ *    edges, or graze a bright highlight: detected by counting separated horizontal spike runs in
+ *    the connected `bg`-matching component itself (with other text boxes masked so adjacent
+ *    balloons' lettering never creates fake runs).
+ * 2. Oversized or single-side-bleeding smooth balloons (bounded vertically, touching at most one
+ *    strip side edge, passing `isBalloon`).
+ * Never alters `bubble` or `zone`, so reader panel cuts and frame borders stay untouched.
+ */
+export function traceShotBalloon(
+  gray: Uint8Array,
+  width: number,
+  height: number,
+  text: Rect,
+  bg: number,
+  allTextLines: Rect[] = [],
+): Rect | null {
+  const reachFrac = config.text.shotBalloonReach;
+  if (!(reachFrac > 0)) return null;
+  const reachY = Math.max(reachFrac * width, text.y1 - text.y0);
+  const reachX = Math.max(Math.max(reachFrac, 0.6) * width, text.x1 - text.x0);
+  const roi: Rect = {
+    x0: Math.max(0, Math.floor(text.x0 - reachX)),
+    y0: Math.max(0, Math.floor(text.y0 - reachY)),
+    x1: Math.min(width, Math.ceil(text.x1 + reachX)),
+    y1: Math.min(height, Math.ceil(text.y1 + reachY)),
+  };
+  const s = 2;
+  const rw = Math.ceil((roi.x1 - roi.x0) / s);
+  const rh = Math.ceil((roi.y1 - roi.y0) / s);
+  const tol = config.text.balloonTolerance;
+  const inMask = (cx: number, cy: number) => {
+    const x = Math.min(width - 1, roi.x0 + cx * s);
+    const y = Math.min(height - 1, roi.y0 + cy * s);
+    return Math.abs(gray[y * width + x] - bg) <= tol;
+  };
+  const seen = new Uint8Array(rw * rh);
+  const stack: number[] = [];
+  const tx0 = Math.floor((text.x0 - roi.x0) / s);
+  const tx1 = Math.ceil((text.x1 - roi.x0) / s);
+  const ty0 = Math.floor((text.y0 - roi.y0) / s);
+  const ty1 = Math.ceil((text.y1 - roi.y0) / s);
+  for (let cy = Math.max(0, ty0); cy < Math.min(rh, ty1); cy++) {
+    for (let cx = Math.max(0, tx0); cx < Math.min(rw, tx1); cx++) {
+      const i = cy * rw + cx;
+      if (!seen[i] && inMask(cx, cy)) {
+        seen[i] = 1;
+        stack.push(i);
+      }
+    }
+  }
+  if (!stack.length) return null;
+
+  let x0 = rw;
+  let y0 = rh;
+  let x1 = 0;
+  let y1 = 0;
+  let n = 0;
+  let sum = 0;
+  let sq = 0;
+  let touchTop = false;
+  let touchBottom = false;
+  let touchLeft = false;
+  let touchRight = false;
+  let leakLeft = false;
+  let leakRight = false;
+  while (stack.length) {
+    const i = stack.pop()!;
+    const cx = i % rw;
+    const cy = (i - cx) / rw;
+    if (cy === 0) touchTop = true;
+    if (cy === rh - 1) touchBottom = true;
+    if (cx === 0) {
+      touchLeft = true;
+      if (roi.x0 > 0) leakLeft = true;
+    }
+    if (cx === rw - 1) {
+      touchRight = true;
+      if (roi.x1 < width) leakRight = true;
+    }
+    const v = gray[Math.min(height - 1, roi.y0 + cy * s) * width + Math.min(width - 1, roi.x0 + cx * s)];
+    n++;
+    sum += v;
+    sq += v * v;
+    if (cx < x0) x0 = cx;
+    if (cx > x1) x1 = cx;
+    if (cy < y0) y0 = cy;
+    if (cy > y1) y1 = cy;
+    if (cx > 0 && !seen[i - 1] && inMask(cx - 1, cy)) {
+      seen[i - 1] = 1;
+      stack.push(i - 1);
+    }
+    if (cx < rw - 1 && !seen[i + 1] && inMask(cx + 1, cy)) {
+      seen[i + 1] = 1;
+      stack.push(i + 1);
+    }
+    if (cy > 0 && !seen[i - rw] && inMask(cx, cy - 1)) {
+      seen[i - rw] = 1;
+      stack.push(i - rw);
+    }
+    if (cy < rh - 1 && !seen[i + rw] && inMask(cx, cy + 1)) {
+      seen[i + rw] = 1;
+      stack.push(i + rw);
+    }
+  }
+
+  const mean = sum / n;
+  const std = Math.sqrt(Math.max(0, sq / n - mean * mean));
+
+  // Ignore lettering strokes inside dialogue line boxes when counting horizontal spike runs so
+  // touching smooth balloons never look spiky from each other's text.
+  const textMask = new Uint8Array(rw * rh);
+  for (const l of allTextLines) {
+    if (!intersect(l, roi)) continue;
+    const lx0 = Math.max(0, Math.floor((l.x0 - 4 - roi.x0) / s));
+    const lx1 = Math.min(rw, Math.ceil((l.x1 + 4 - roi.x0) / s));
+    const ly0 = Math.max(0, Math.floor((l.y0 - 2 - roi.y0) / s));
+    const ly1 = Math.min(rh, Math.ceil((l.y1 + 2 - roi.y0) / s));
+    for (let cy = ly0; cy < ly1; cy++) textMask.fill(1, cy * rw + lx0, cy * rw + lx1);
+  }
+
+  const runs = new Int16Array(rh);
+  const rowCount = new Int16Array(rh);
+  const rowX0 = new Int16Array(rh).fill(rw);
+  const rowX1 = new Int16Array(rh).fill(-1);
+  for (let cy = y0; cy <= y1; cy++) {
+    let r = 0;
+    let cnt = 0;
+    let prev = 0;
+    const off = cy * rw;
+    for (let cx = x0; cx <= x1; cx++) {
+      const idx = off + cx;
+      const cur = textMask[idx] ? prev : seen[idx];
+      if (seen[idx]) {
+        cnt++;
+        if (cx < rowX0[cy]) rowX0[cy] = cx;
+        if (cx > rowX1[cy]) rowX1[cy] = cx;
+      }
+      if (cur && !prev) r++;
+      prev = cur;
+    }
+    runs[cy] = r;
+    rowCount[cy] = cnt;
+  }
+
+  // 1. Starburst / spiky flash balloon.
+  if (std <= config.text.balloonMaxStd) {
+    const scanSide = (startCy: number, dir: -1 | 1, leaked: boolean) => {
+      let peakRuns = 0;
+      let spikeRows = 0;
+      let lastSpikeCy = startCy;
+      let lastAnyCy = startCy;
+      let sawSpikes = false;
+      let lowAfterSpikes = 0;
+      let sx0 = rw;
+      let sx1 = -1;
+      for (let cy = startCy; cy >= y0 && cy <= y1; cy += dir) {
+        if (rowCount[cy] === 0) break;
+        const r = runs[cy];
+        lastAnyCy = cy;
+        if (r > peakRuns) peakRuns = r;
+        if (r >= 6) {
+          sawSpikes = true;
+          lowAfterSpikes = 0;
+          lastSpikeCy = cy;
+          if (r >= 8) spikeRows++;
+        } else if (sawSpikes) {
+          lowAfterSpikes++;
+          // If a spike grazed a bright highlight and leaked vertically, stop where spikes ended.
+          if (leaked && lowAfterSpikes >= 4) break;
+        }
+        // Don't let a full-width panel gutter row widen a side thought bubble.
+        if (rowCount[cy] < 0.96 * rw || r >= 4) {
+          if (rowX0[cy] < sx0) sx0 = rowX0[cy];
+          if (rowX1[cy] > sx1) sx1 = rowX1[cy];
+        }
+      }
+      const endCy = leaked && sawSpikes ? lastSpikeCy : lastAnyCy;
+      return { endCy, peakRuns, spikeRows, sawSpikes, sx0, sx1 };
+    };
+
+    const up = scanSide(Math.max(y0, ty0 - 1), -1, touchTop);
+    const dn = scanSide(Math.min(y1, ty1), 1, touchBottom);
+    const peakRuns = Math.max(up.peakRuns, dn.peakRuns);
+    const spikeRows = up.spikeRows + dn.spikeRows;
+    const isStarburst =
+      ((up.peakRuns >= 10 && dn.peakRuns >= 10 && spikeRows >= 10) || (peakRuns >= 16 && spikeRows >= 12)) &&
+      (!touchTop || up.sawSpikes) &&
+      (!touchBottom || dn.sawSpikes);
+
+    if (isStarburst) {
+      const tipPad = Math.round(0.025 * width);
+      const fx0 = Math.min(tx0, up.sx0, dn.sx0);
+      const fx1 = Math.max(tx1, up.sx1 + 1, dn.sx1 + 1);
+      return {
+        x0: Math.max(0, roi.x0 + fx0 * s),
+        y0: Math.max(0, roi.y0 + up.endCy * s - tipPad),
+        x1: Math.min(width, roi.x0 + fx1 * s),
+        y1: Math.min(height, roi.y0 + (dn.endCy + 1) * s + tipPad),
+      };
+    }
+  }
+
+  // 2. Smooth oversized or single-side-bleeding balloon (bounded vertically, not full-width gutter).
+  if (touchTop || touchBottom || leakLeft || leakRight) return null;
+  if (touchLeft && touchRight) return null;
+  const rawRect = {
+    x0: roi.x0 + x0 * s,
+    y0: roi.y0 + y0 * s,
+    x1: Math.min(width, roi.x0 + (x1 + 1) * s),
+    y1: Math.min(height, roi.y0 + (y1 + 1) * s),
+  };
+  const boxNonTextStd = nonTextStd(gray, width, rawRect, text, mean);
+  if (!isBalloon({ std, area: n * s * s, bg, boxNonTextStd }, text)) return null;
+  const margin = Math.round(config.text.balloonMargin * width);
+  return pad(rawRect, margin, width, height);
+}
+
 export interface TextAnalysis {
   lines: TextLine[];
   blocks: TextBlock[];
+  systemWindows: SystemWindow[];
 }
 
 /** OCR detections big enough to be lettering. Their order matches the readings passed to analyzeText. */
@@ -303,7 +559,7 @@ function levenshtein(a: string, b: string): number {
 const similarReading = (a: string, b: string) =>
   a.length >= 4 && b.length >= 4 && levenshtein(a, b) <= 0.35 * Math.max(a.length, b.length);
 
-export function analyzeText(strip: Strip, raw: Detection[], readings: LineReading[]): TextAnalysis {
+export function analyzeText(strip: Strip, raw: Detection[], readings: LineReading[], flat?: Uint8Array): TextAnalysis {
   const { gray, width, height } = strip;
   const t = config.text;
   const repeated = findWatermarks(raw, strip.pages, width);
@@ -369,7 +625,14 @@ export function analyzeText(strip: Strip, raw: Detection[], readings: LineReadin
     l.kind = 'watermark';
     l.why = `part of a site banner with "${mark.read}"`;
   }
-  return demoteShortOpenText(lines, buildBlocks(gray, width, height, lines));
+  const initialBlocks = buildBlocks(gray, width, height, lines);
+  // Separate manhwa/webtoon system windows before demoting short open text so short labels/buttons
+  // inside translucent system windows (STR, HP, YES, NO) stay part of the window.
+  const separated = detectSystemWindows(strip, lines, initialBlocks, flat);
+  const demoted = demoteShortOpenText(separated.lines, separated.blocks);
+  const sfxDemoted = demoteOpenSfxBlocks(demoted.lines, demoted.blocks);
+  const propDemoted = demotePropTextBlocks(sfxDemoted.lines, sfxDemoted.blocks, width);
+  return { lines: propDemoted.lines, blocks: propDemoted.blocks, systemWindows: separated.systemWindows };
 }
 
 /**
@@ -442,6 +705,15 @@ export function buildBlocks(gray: Uint8Array, width: number, height: number, lin
     }
   }
   blocks = blocks.sort((a, b) => a.zone.y0 - b.zone.y0).map((b, i) => ({ ...b, id: i }));
+  // Shot-planning-only extended balloon bounds (starburst/spiky flash balloons, oversized or
+  // single-side-bleeding balloons) for blocks that traceRegion left open.
+  const allTextLines = cand.map((i) => lines[i] as Rect);
+  for (const b of blocks) {
+    if (b.bubble !== null) continue;
+    const bg = Math.round(median(b.lines.map((i) => lines[i].bg)));
+    const ext = traceShotBalloon(gray, width, height, b.text, bg, allTextLines);
+    if (ext) b.shotZone = union(ext, b.zone);
+  }
   return blocks;
 }
 
@@ -498,9 +770,15 @@ const HANGUL = /[가-힣ㄱ-ㆎ]/;
  * 'noise', and the block is removed (ids renumbered); each line keeps the block's zone as `formerZone`, so the planner still offers its crops and edges. Line indices do not change. Pure: returns new
  * arrays and copies of changed lines; used by analyzeText and by scripts/variants.ts on saved data.
  */
-export function demoteShortOpenText(lines: TextLine[], blocks: TextBlock[], minConf: number = config.text.shortOpenMinConf): TextAnalysis {
+export function demoteShortOpenText(
+  lines: TextLine[],
+  blocks: TextBlock[],
+  minConf: number = config.text.shortOpenMinConf,
+): { lines: TextLine[]; blocks: TextBlock[] } {
   if (!(minConf > 0)) return { lines, blocks };
-  const short = (l: TextLine) => ((l.read ?? '').match(/[A-Za-z]/g) ?? []).length <= 3 && l.readConf < minConf;
+  const short = (l: TextLine) =>
+    (((l.read ?? '').match(/[A-Za-z]/g) ?? []).length <= 3 && l.readConf < minConf) ||
+    (l.inkFrac === 0 && l.bgFrac >= 0.9 && l.readConf < 0.75);
   const out = lines.slice();
   const keep: TextBlock[] = [];
   for (const b of blocks) {
@@ -512,6 +790,135 @@ export function demoteShortOpenText(lines: TextLine[], blocks: TextBlock[], minC
       const l = lines[i];
       const ko = HANGUL.test(l.readKo ?? '');
       out[i] = { ...l, kind: ko ? 'sfx' : 'noise', formerZone: b.zone, why: `short open text "${l.read}" (conf ${l.readConf}) is ${ko ? 'a sound effect (Hangul in the Korean reading)' : 'not readable'}, not dialogue` };
+    }
+  }
+  return { lines: out, blocks: keep.map((b, i) => ({ ...b, id: i })) };
+}
+
+const OPEN_SFX_WORDS = new Set([
+  'slap', 'jump', 'ding', 'shake', 'shaken', "shake'n", 'huff', 'twist', 'splish', 'splosh',
+  'splash', 'smile', 'tilt', 'creak', 'clack', 'clamor', 'nudge', 'gulp', 'swish', 'whoosh',
+  'swoosh', 'fwoosh', 'thud', 'bam', 'bang', 'boom', 'kaboom', 'crash', 'crack', 'smash',
+  'shatter', 'snap', 'pop', 'click', 'beep', 'ring', 'chime', 'knock', 'tap', 'step', 'stomp',
+  'thump', 'pound', 'whack', 'smack', 'wham', 'pow', 'slash', 'slice', 'clang', 'shing',
+  'zap', 'buzz', 'hum', 'whir', 'rumble', 'roar', 'growl', 'hiss', 'gasp', 'sigh', 'pant',
+  'sniff', 'cough', 'sneak', 'creep', 'dash', 'zoom', 'flinch', 'shiver', 'tremble', 'glare',
+  'stare', 'blink', 'nod', 'shrug', 'drip', 'drop', 'slide', 'skid', 'spin', 'whirl', 'flip',
+  'grab', 'grip', 'clench', 'rustle', 'rattle', 'squeak', 'screech', 'haa', 'heh', 'hmph',
+  'tch', 'tsk', 'pfft', 'crunch', 'chomp', 'munch', 'sip', 'chew', 'badump', 'ba-dump',
+  'throb', 'pulse', 'pat', 'rub', 'poke', 'tug', 'yank', 'slam', 'poof', 'puff', 'flash',
+  'sparkle', 'shimmer', 'clink', 'clank', 'thwack', 'splat', 'plop', 'squish', 'woosh',
+  'vwoom', 'whoom', 'bzzt', 'zzzt', 'tick', 'tock', 'scoff', 'smirk', 'grin', 'frown',
+]);
+
+function isOpenSfxLine(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || /\?/.test(trimmed)) return false;
+  const cleaned = trimmed.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9']+$/g, '').toLowerCase();
+  if (!cleaned) return false;
+  const words = cleaned.split(/\s+/);
+  if (words.length > 2) return false;
+  return words.every((w) => OPEN_SFX_WORDS.has(w.replace(/[^a-z'-]/g, '')));
+}
+
+/**
+ * Demote open text blocks (no enclosed balloon and no shotZone) whose every line is an English
+ * comic sound-effect word painted directly over art (e.g. SLAP, JUMP, DING, SHAKE, HUFF, TWIST,
+ * SPLISH/SPLOSH, CREAK, NUDGE). Preserves `formerZone` so side crops/edges remain available while
+ * preventing SFX lettering over a character from tripping `dialogue_on_face`.
+ */
+export function demoteOpenSfxBlocks(
+  lines: TextLine[],
+  blocks: TextBlock[],
+  enabled: boolean = config.text.demoteOpenSfx,
+): { lines: TextLine[]; blocks: TextBlock[] } {
+  if (!enabled) return { lines, blocks };
+  const out = lines.slice();
+  const keep: TextBlock[] = [];
+  for (const b of blocks) {
+    if (b.bubble !== null || b.shotZone) {
+      keep.push(b);
+      continue;
+    }
+    const blockLines = b.lines.map((i) => lines[i]);
+    const allSfx = blockLines.length > 0 && blockLines.every((l) => isOpenSfxLine(l.read));
+    // Also catch repeated single-word SFX pairs like "TAP / TAP" or "SNEAK / SNEAK" on art.
+    const norms = blockLines.map((l) => l.read.trim().replace(/[^A-Za-z]/g, '').toLowerCase());
+    const repeatedSingle =
+      blockLines.length >= 2 &&
+      blockLines.every((l) => !/\?/.test(l.read) && l.read.trim().split(/\s+/).length === 1) &&
+      norms[0].length >= 3 &&
+      norms[0].length <= 8 &&
+      norms.every((w) => w === norms[0]) &&
+      OPEN_SFX_WORDS.has(norms[0]);
+    if (!allSfx && !repeatedSingle) {
+      keep.push(b);
+      continue;
+    }
+    for (const i of b.lines) {
+      const l = lines[i];
+      out[i] = { ...l, kind: 'sfx', formerZone: b.zone, why: `open sound-effect lettering "${l.read}", not dialogue` };
+    }
+  }
+  return { lines: out, blocks: keep.map((b, i) => ({ ...b, id: i })) };
+}
+
+const DIALOGUE_START_RE = /^(?:i|i'm|i'll|i've|you|you're|he|she|we|they|my|your|his|her|it|it's|that|this|what|why|whydid|how|who|where|when|no|yes|hey|oh|ah|huh|wait|stop|please|don't|do|did|can|will|let|come|go|and|but|or|so|then|because|among|see|a|an|the)\b/i;
+
+/**
+ * Demote diegetic in-world prop/document/sign titles printed directly on a shaded physical object
+ * (e.g. "COMMERCIAL HOUSING / CONTRACT" on a held cyan document, wall signs, nameplates).
+ * Requires: no enclosed balloon and no shotZone, mid-tone shaded background (45 < bg < 200),
+ * 1-3 short title lines with no sentence punctuation (! ? , . ;), not conversational dialogue,
+ * and bold/large display print metrics (tall glyphs or high ink fraction on shaded surface).
+ * Demotes to 'sfx' with `formerZone` preserved so video shots keep the prop whole instead of
+ * chopping it off as speech dialogue.
+ */
+export function demotePropTextBlocks(
+  lines: TextLine[],
+  blocks: TextBlock[],
+  stripWidth: number,
+  enabled: boolean = config.text.demotePropText,
+): { lines: TextLine[]; blocks: TextBlock[] } {
+  if (!enabled) return { lines, blocks };
+  const out = lines.slice();
+  const keep: TextBlock[] = [];
+  for (const b of blocks) {
+    if (b.bubble !== null || b.shotZone || b.lines.length === 0 || b.lines.length > 3) {
+      keep.push(b);
+      continue;
+    }
+    const bls = b.lines.map((i) => lines[i]);
+    const medBg = median(bls.map((l) => l.bg));
+    if (medBg <= 45 || medBg >= 200) {
+      keep.push(b);
+      continue;
+    }
+    const joined = bls.map((l) => l.read.trim()).join(' ').trim();
+    const hasSentencePunct = /[!?.,;:]|[-–—_]$|^[-–—]/.test(joined);
+    const words = joined.split(/\s+/).filter(Boolean);
+    const letters = (joined.match(/[A-Za-z]/g) ?? []).length;
+    const upper = (joined.match(/[A-Z]/g) ?? []).length;
+    const isTitleStyle = letters >= 3 && (upper / letters >= 0.75 || words.every((w) => /^[A-Z]/.test(w)));
+    const avgInk = bls.reduce((s, l) => s + l.inkFrac, 0) / bls.length;
+    const minBgFrac = Math.min(...bls.map((l) => l.bgFrac));
+    const medLineH = median(bls.map((l) => l.y1 - l.y0));
+    const looksPrinted = (medLineH >= 0.065 * stripWidth && avgInk >= 0.28) || (avgInk >= 0.35 && minBgFrac <= 0.65);
+    const isProp =
+      !hasSentencePunct &&
+      words.length >= 1 &&
+      words.length <= 6 &&
+      bls.every((l) => l.read.trim().split(/\s+/).length <= 4) &&
+      isTitleStyle &&
+      !DIALOGUE_START_RE.test(joined) &&
+      looksPrinted;
+    if (!isProp) {
+      keep.push(b);
+      continue;
+    }
+    for (const i of b.lines) {
+      const l = lines[i];
+      out[i] = { ...l, kind: 'sfx', formerZone: b.zone, why: `in-world prop/sign lettering "${l.read}", not dialogue` };
     }
   }
   return { lines: out, blocks: keep.map((b, i) => ({ ...b, id: i })) };

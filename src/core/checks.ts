@@ -24,6 +24,7 @@ export function runChecks(
   const uncovered = runs(visible).filter((r) => r.y1 - r.y0 >= 4);
 
   const dialogue = lines.filter((l) => l.kind === 'text');
+  const protectedLines = lines.filter((l) => l.kind === 'text' || l.kind === 'system');
   const cuts = new Set<number>();
   for (const p of panels) {
     if (p.top !== 'start') cuts.add(p.y0);
@@ -36,7 +37,7 @@ export function runChecks(
     // A cut on an empty row cannot slice a face, whatever the box says.
     const rowVisible = y > 0 && y < height && rowHasEdges(gray, width, y);
     if (rowVisible && heads.some((h) => crossesY(h, y, 0.1 * (h.y1 - h.y0)))) throughHeads++;
-    if (dialogue.some((l) => crossesY(l, y, 2))) throughText++;
+    if (protectedLines.some((l) => crossesY(l, y, 2))) throughText++;
     if (rowSlicesBalloon(gray, width, height, y)) throughBalloon++;
   }
 

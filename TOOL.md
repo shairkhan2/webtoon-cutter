@@ -107,17 +107,19 @@ They are listed in `manifest.json` under `panels`, in reading order. The image o
 | Field | Meaning |
 |---|---|
 | `id`, `index` | `p001`, 1, ... |
-| `role` | `art`, `art_text` (art with balloons), `text` (dialogue only), `decor`, `credits` |
+| `role` | `art`, `art_text` (art with balloons), `system_window` (standalone manhwa RPG UI panel), `text` (dialogue only), `decor`, `credits` |
 | `reader` | `false` for credit and promo panels. Their images are written too: skip them. |
 | `y0`, `y1` | Where the panel sits in the strip, in pixels. |
 | `pages` | The `.cbz` pages it comes from. |
 | `shotIds` | The video shots cut from it. |
-| `videoSkip` | Why an art panel has no shot: `too_much_dialogue`, `empty_stretch`, `no_focus`, `leftover`, ... |
+| `videoSkip` | Why an art or system-window panel has no shot: `too_much_dialogue`, `empty_stretch`, `no_focus`, `leftover`, ... |
 
-The lettering is in `textLines`, and the dialogue groups and balloons are in `textBlocks`. A text
-line's `kind` is `text` (dialogue), `sfx` (sound effect), `watermark` (site or credit lettering)
-or `noise`. Its `read` field is the OCR reading the tool uses to classify it. It is rough (mixed
-case, missing letters), so have the vision model read the panel image for the script.
+The lettering is in `textLines`, dialogue groups and balloons are in `textBlocks`, and detected
+manhwa/webtoon RPG system windows are in `systemWindows`. A text line's `kind` is `text`
+(dialogue), `system` (system window UI lettering), `sfx` (sound effect), `watermark` (site or
+credit lettering) or `noise`. Its `read` field is the OCR reading the tool uses to classify it. It
+is rough (mixed case, missing letters), so have the vision model read the panel image for the
+script.
 
 ### `shots.json`
 
@@ -160,8 +162,8 @@ case, missing letters), so have the vision model read the panel image for the sc
 |---|---|
 | `file`, `readerFile` | Paths relative to the output folder. |
 | `panel`, `panelIndex` | The reader panel the shot comes from, to line it up with the script. |
-| `tier` | `A` people shot, `B` b-roll (scenery, objects, signs). |
-| `focus` | `face`, `body` (a person with no usable face: back view, action) or `detail` (drawn scene or object). |
+| `tier` | `A` people shot, `B` b-roll (scenery, objects, signs, system windows). |
+| `focus` | `face`, `body` (a person with no usable face: back view, action), `detail` (drawn scene or object), or `system_window` (manhwa RPG system UI window). |
 | `framing` | `close_up`, `medium_close`, `medium`, `full`, `wide`, from where the frame ends under the chin. |
 | `score` | Shot quality, from about 0.3 (weak b-roll) to 1.2 (big clear face, clean frame). |
 | `rect` | The shot in strip pixels. |

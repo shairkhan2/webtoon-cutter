@@ -31,8 +31,8 @@ are relative to `data/`) plus anything uploaded in the viewer (`data/uploads/`).
 
 | Field | Meaning |
 |---|---|
-| `tier` | `A` people shot, `B` b-roll (scenery, objects, effects). Filter B out to use people only. |
-| `focus` | `face` · `body` (no face visible: back view, action) · `detail` (drawn scene or object) |
+| `tier` | `A` people shot, `B` b-roll (scenery, objects, effects, system windows). Filter B out to use people only. |
+| `focus` | `face` · `body` (no face visible: back view, action) · `detail` (drawn scene or object) · `system_window` (manhwa/webtoon RPG system UI window) |
 | `framing` | `close_up` · `medium_close` · `medium` · `full` · `wide` (from where the frame ends under the chin) |
 | `size`, `screens` | Box size, and its height in 16:9 frames at its width. Shots are meant to be shown whole, fitted to the frame height over a blurred copy (the reference recap layout). Most tall panels give a 9:16 box (`screens` 3.16), at most 7% taller (3.38). |
 | `motion` | `pan` when the box is taller than one 16:9 frame, for a project that fills the frame and scrolls instead. |
@@ -85,6 +85,22 @@ leftover`) unless it stands on its own: score at least `leftoverMinScore` (0.5) 
 What lettering is comes from **reading it**: readable English is dialogue (protected), Korean or a
 huge single word is a sound effect (part of the art), site names and credits are watermarks, and
 boxes that read as nothing are ignored.
+
+**Manhwa/webtoon system windows (separate path).** RPG UI popups (status screens, quest boxes,
+skill/item info, level-up and notification alerts) are detected automatically from RPG/UI text
+cues combined with rectangular/chromatic/dark UI framing (`src/core/system-windows.ts`, toggle
+`config.systemWindows.enabled`). Their lines are separated from dialogue blocks (`kind: "system"`,
+stored in `manifest.systemWindows`), protected from reader cuts, and routed through a dedicated
+video-eligibility path:
+- Standalone system-window panels get `role: "system_window"` (instead of dialogue-only `text`) and
+  are framed whole by a dedicated planner (`tier: "B"`, `focus: "system_window"`), keeping compact
+  notification popups eligible (`config.systemWindows.minScreens`) while still applying dialogue
+  limits to any real speech balloons nearby.
+- System windows overlaid on art or character panels do not count toward `dialogueShare`,
+  `dialogueLines`, or `dialogue_on_face`, and fall back to a `system_window` shot if surrounding art
+  alone has no b-roll focus.
+- Ordinary speech balloons, narration boxes, and scanlation credit/promo boxes stay on the dialogue
+  and credits paths.
 
 **Credits, watermarks and promo pages, for any source.** There is no list of scan groups to keep
 up to date (checked on test chapters from 15 groups). A line is a site or credit line when it

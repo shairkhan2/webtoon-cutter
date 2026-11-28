@@ -115,4 +115,58 @@ describe('borders', () => {
     const ps = pieces([balloon({ x0: 150, y0: 870, x1: 350, y1: 940 }, { x0: 100, y0: 800, x1: 400, y1: 1000 })]);
     expect(ps).toHaveLength(1);
   });
+
+  it('does not slice a foreground person at a weak non-gutter horizontal line', () => {
+    // Two textured bands with a dark counter line at y=900..906 occluded by a foreground character's
+    // neck/body (y=870..930, x=180..380 -> stroke coverage ~0.75, neither side is a white/black gutter).
+    const s = strip([{ h: 900 }, { h: 6, rgb: [12, 12, 12] }, { h: 900 }]);
+    for (let y = 870; y < 930; y++) {
+      for (let x = 180; x < 380; x++) {
+        const i = (y * W + x) * 3;
+        s.rgb[i] = 210;
+        s.rgb[i + 1] = 170;
+        s.rgb[i + 2] = 150;
+        s.gray[y * W + x] = 180;
+      }
+    }
+    const ps = segment({
+      width: W,
+      height: s.H,
+      gray: s.gray,
+      rgb: s.rgb,
+      rows: analyzeRows(s.gray, W, s.H),
+      cells: analyzeCells(s.gray, W, s.H),
+      heads: [{ kind: 'head', x0: 180, y0: 620, x1: 360, y1: 880, score: 0.9 }],
+      faces: [{ kind: 'face', x0: 200, y0: 680, x1: 340, y1: 860, score: 0.85 }],
+      persons: [{ kind: 'person', x0: 60, y0: 600, x1: 520, y1: 1400, score: 0.84 }],
+      blocks: [],
+      pages: [{ index: 1, file: '1.jpg', y0: 0, y1: s.H, width: W }],
+    }).pieces;
+    expect(ps).toHaveLength(1);
+  });
+
+  it('keeps extreme close-up jaws and numeric UI displays intact during forced tall-panel splits', () => {
+    // 5.5*W textured strip (4400px > maxHeight 4.5*W=3600px) with a giant close-up head ending right
+    // at the midpoint (y=1400..2200): splitTall must clear the jaw margin (0.28*800 = 224px below 2200).
+    const s = strip([{ h: Math.round(5.5 * W) }]);
+    const h0 = Math.round(1.75 * W);
+    const h1 = Math.round(2.75 * W);
+    const ps = segment({
+      width: W,
+      height: s.H,
+      gray: s.gray,
+      rgb: s.rgb,
+      rows: analyzeRows(s.gray, W, s.H),
+      cells: analyzeCells(s.gray, W, s.H),
+      heads: [{ kind: 'head', x0: 40, y0: h0, x1: W - 40, y1: h1, score: 0.6 }],
+      faces: [],
+      persons: [{ kind: 'person', x0: 20, y0: h0, x1: W - 20, y1: h1 + 10, score: 0.9 }],
+      blocks: [],
+      pages: [{ index: 1, file: '1.jpg', y0: 0, y1: s.H, width: W }],
+    }).pieces;
+    expect(ps.length).toBeGreaterThanOrEqual(2);
+    const cutY = ps[0].y1;
+    // Cut must either be cleanly above the head or cleanly below the jaw margin.
+    expect(cutY <= h0 || cutY >= h1 + Math.round(0.25 * (h1 - h0))).toBe(true);
+  });
 });

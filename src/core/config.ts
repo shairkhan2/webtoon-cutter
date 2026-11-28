@@ -2,7 +2,7 @@
  * Every tunable in one place. Geometric values are fractions of the strip width (W)
  * so the same settings work for 690, 720, 800 or 900 px wide series.
  */
-export const PIPELINE_VERSION = 'ts-2.7.0';
+export const PIPELINE_VERSION = 'ts-2.8.0';
 
 export const config = {
   load: {
@@ -105,6 +105,12 @@ export const config = {
      * his head). Not tried: the bigger reach for shot planning only, with reader cuts unchanged.
      */
     balloonReach: 0.3 as number,
+    /**
+     * Extended reach (×W) for shot-planning-only balloon tracing when `traceRegion` returns null
+     * (starburst/spiky flash balloons, oversized or single-side-bleeding balloons). Reader panel
+     * cuts keep `balloonReach` (0.3) unchanged so frame borders are never hidden. Set 0 to disable.
+     */
+    shotBalloonReach: 0.55 as number,
     /** Padding around text when no enclosed balloon is found, in line heights (min 12 px). */
     loosePadLines: 0.6,
     /**
@@ -118,6 +124,66 @@ export const config = {
      * dialogue_on_face, no cut-through-line reject, no balloon area, no line count.
      */
     shortOpenMinConf: 0.8 as number,
+    /**
+     * Demote open text blocks (no enclosed balloon and no shotZone) whose every line is a comic
+     * sound-effect word (e.g. SLAP, JUMP, DING, SHAKE, HUFF, TWIST, SPLISH/SPLOSH, CREAK) painted
+     * directly over art so they become 'sfx' with formerZone preserved instead of killing face shots.
+     */
+    demoteOpenSfx: true as boolean,
+    /**
+     * Demote short ALL-CAPS/title-case open text printed directly on a shaded physical prop (paper,
+     * contract, sign, nameplate, book cover — no speech balloon, mid-tone bg 45..200, no sentence
+     * punctuation) so video shots keep the prop intact instead of cropping it off as dialogue.
+     */
+    demotePropText: true as boolean,
+  },
+  /**
+   * Dedicated path for manhwa/webtoon RPG system windows (status screens, quest boxes, skill/item
+   * popups, system notifications). Detected from RPG/UI text cues plus rectangular/chromatic/dark
+   * framing, separated from dialogue blocks so they do not trip dialogue limits, and planned via a
+   * dedicated video-eligibility path.
+   */
+  systemWindows: {
+    /** Set false to turn off system-window detection and keep everything on the dialogue path. */
+    enabled: true as boolean,
+    /** Minimum text-cue score: visual framing alone never turns a narration box into a system window. */
+    minTextScore: 0.3,
+    /** Multi-cue text threshold that passes even when translucent art obscures the window frame. */
+    strongTextScore: 0.7,
+    /** Text threshold when backed by a rectangular frame or distinctive UI colour/layout. */
+    textWithVisual: 0.45,
+    minVisualWithText: 0.3,
+    /** Strong visual UI threshold (e.g. framed chromatic/dark window) allowing shorter system text. */
+    strongVisualScore: 0.55,
+    /** Guard for white oval speech balloons: require unmistakable multi-cue text. */
+    whiteOvalTextScore: 0.85,
+    /** How far outward from the text (×W) to search for a 4-sided rectangular UI border. */
+    frameReachX: 0.3,
+    frameReachY: 0.55,
+    /** Minimum straight-edge coverage along each side of a detected rectangular frame. */
+    borderCoverage: 0.65,
+    /** RGB contrast thresholds for detecting rectangular window borders and glowing strokes. */
+    edgeContrast: 28,
+    strokeContrast: 24,
+    /** Minimum fill ratio inside a traced region for it to count as rectangular rather than oval. */
+    rectFillMin: 0.85,
+    /** Minimum RGB chroma (max - min) for a chromatic UI background (blue/cyan/red/purple/gold). */
+    uiChromaMin: 22,
+    /** Maximum background luma for a dark/slate UI window (light text on dark panel). */
+    darkBgMax: 105,
+    /** Vertical and horizontal gaps (×W) for grouping multi-block fragments of one system window. */
+    groupGapY: 0.22,
+    groupGapX: 0.45,
+    /** Padding around system-window text when no border was traced, in line heights (min 16 px). */
+    loosePadLines: 0.9,
+    /** Margin around a system window when framing a dedicated video shot (×W). */
+    shotPad: 0.03,
+    /** Minimum height in 16:9 screens for a standalone system-window shot (compact popups). */
+    minScreens: 0.22,
+    /** Maximum share of a system-window shot that may be covered by separate speech balloons. */
+    maxDialogueShare: 0.12,
+    /** Base shot quality score for a clean system-window shot (comparable to strong b-roll). */
+    baseScore: 0.58,
   },
   frames: {
     maxSlope: 0.7,
@@ -138,7 +204,7 @@ export const config = {
     /** Gutter margin kept around each panel (px, capped at half the gutter). */
     marginPx: 24,
     /** Soft maximum reader panel height (×W). Taller pieces split at the cheapest safe row. */
-    maxHeight: 4.0,
+    maxHeight: 4.5,
     minSplitHeight: 0.7,
     /** Consecutive text-only pieces closer than this (×W) form one reader panel... */
     textJoinGap: 0.25,
@@ -184,14 +250,14 @@ export const config = {
     minScreens: 0.6, // part of a panel shorter than this needs too much zoom
     minScreensWholePanel: 0.3, // a short wide panel (eyes close-up) is shown whole, letterboxed
     /**
-     * Sweet spot (w/h): a 9:16 box, 900×1600 at W = 900, like the reference video's tall panel
-     * (0.58). A box may be up to maxOverSweet taller only when that lets it show something whole:
-     * the whole panel, a whole stretch of art, or a figure from head to feet. It then loses
-     * overCost of its score per unit of extra height, so it stays 9:16 when nothing is gained.
+     * Sweet spot (w/h): a 9:16 box (1.78×W). A box may grow up to maxOverSweet taller (up to ~2.58×W)
+     * when both ends sit on natural art/subject boundaries so downstream target-tracking/framing keeps
+     * full bodies, held objects, props, and nearby characters in one continuous shot instead of chopping
+     * them into fragments. It loses a gentle overCost per unit of extra height so empty space never wins.
      */
     sweetBox: 9 / 16,
-    maxOverSweet: 0.07,
-    overCost: 0.1,
+    maxOverSweet: 0.45,
+    overCost: 0.06,
     /**
      * Share of a shot's score that depends on how much of the panel's art it shows: rows holding a
      * subject or drawn detail (balloons excluded), compared with the best box of the largest size.
@@ -229,14 +295,15 @@ export const config = {
      * bodies). In a wide shot the drawn scene carries it, so only the share counts. B-roll (no
      * people) allows only slivers of balloon.
      */
-    maxDialogueShare: 0.2,
+    maxDialogueShare: 0.22,
     maxDialogueVsFace: 0.6,
-    maxDialogueShareBroll: 0.04,
-    /** Readable dialogue lines allowed inside a shot: about one balloon, never a wall of text. */
+    maxDialogueShareBroll: 0.06,
+    /** Readable dialogue lines allowed inside a short single-person shot; scales up on taller/group shots. */
     maxDialogueLines: 4,
     /**
-     * Score lost per unit of balloon share, and per whole dialogue line inside. Kept small, so a
-     * box does not shrink and lose art just to leave a balloon out; among equal boxes, less text wins.
+     * Score lost per unit of balloon share, and per whole dialogue line inside. Applied at full
+     * strength for edge balloons (so shots stop cleanly before top/bottom text walls) and halved
+     * when balloons sit inside the middle of a continuous scene/crowd/object.
      */
     balloonCost: 0.5,
     lineCost: 0.03,
@@ -297,12 +364,19 @@ export const config = {
     bodyCutCost: 1 as number,
     bodyCutMinConf: 0.6 as number,
     /**
-     * R1b (false = off). A side crop's art-kept term is multiplied by the busy cells in the crop over
+     * Minimum person-detector confidence for a headless, faceless person box to stand as a Tier A
+     * 'body' subject on its own. Lower-confidence boxes still attach to detected heads/faces; without
+     * a head, weak detections (0.35-0.58) are frequently buildings, phones, desks, crystals or effects
+     * that hijack Tier A priority and force narrow side-crops over clean full-width b-roll.
+     */
+    bodyOnlyMinConf: 0.6 as number,
+    /**
+     * R1b. A side crop's art-kept term is multiplied by the busy cells in the crop over
      * the busy cells of the full-width box over the same rows (busy = detail iso/ink >= 0.02 on the
      * lettering-masked map, or inside a face, head or body box). A crop that drops a side holding
      * drawing then no longer counts as keeping all the art.
      */
-    sideArtKept: false as boolean,
+    sideArtKept: true as boolean,
     /**
      * R2b (false = off). Drop a head detection H when no face is centred in it, its score is below 0.5
      * and a person box holds the centres of H and of another head G with a higher score whose centre

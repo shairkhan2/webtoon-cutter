@@ -13,7 +13,7 @@ import { buildPanels, segment } from './segment.ts';
 import { planShots } from './shots.ts';
 import { analyzeText, lineCandidates, smallSiteLines } from './text.ts';
 import type { ChunkInfo, Detection, Manifest, ProgressFn, Shot, Strip } from './types.ts';
-import { blurMarks } from './watermarks.ts';
+import { blurMarks, expandBadgeEmblems } from './watermarks.ts';
 
 export interface RunOptions {
   cbzPath: string;
@@ -88,8 +88,22 @@ export async function runPipeline(opts: RunOptions): Promise<Manifest> {
   let shots: Shot[];
   let smallSiteCount = 0;
   try {
-    text = analyzeText(strip, lineDets, readings);
-    seg = segment({ width, height, gray, rgb: strip.rgb, rows, cells, heads, persons, blocks: text.blocks, pages: strip.pages });
+    text = analyzeText(strip, lineDets, readings, rows.flat);
+    seg = segment({
+      width,
+      height,
+      gray,
+      rgb: strip.rgb,
+      rows,
+      cells,
+      heads,
+      faces,
+      persons,
+      blocks: text.blocks,
+      lines: text.lines,
+      systemWindows: text.systemWindows,
+      pages: strip.pages,
+    });
     panels = buildPanels(seg, strip.pages, width, height);
     creditPages = findCreditPages(strip.pages, text.lines, width);
     for (const p of creditPanels(panels, strip.pages, creditPages, text.lines, text.blocks)) {
@@ -105,6 +119,7 @@ export async function runPipeline(opts: RunOptions): Promise<Manifest> {
         heads,
         persons,
         blocks: text.blocks,
+        systemWindows: text.systemWindows,
         lines: text.lines,
         frameLines: seg.frameLines,
         pages: strip.pages,
@@ -134,7 +149,7 @@ export async function runPipeline(opts: RunOptions): Promise<Manifest> {
   const checks = runChecks(gray, width, height, panels, shots, heads, faces, text.lines);
 
   progress('write', 0);
-  const chunks = await writeImages(strip, panels, shots, opts.outDir, progress);
+  const chunks = await writeImages(strip, panels, shots, opts.outDir, progress, faces, text.lines);
   lap('write_s');
   timings.total_s = Math.round(performance.now() - t0) / 1000;
 
@@ -149,6 +164,7 @@ export async function runPipeline(opts: RunOptions): Promise<Manifest> {
     detections,
     textLines: text.lines,
     textBlocks: text.blocks,
+    systemWindows: text.systemWindows,
     gutters: seg.gutters,
     frameLines: seg.frameLines,
     panels,
@@ -159,14 +175,18 @@ export async function runPipeline(opts: RunOptions): Promise<Manifest> {
       panels: panels.length,
       art: count(panels, (p) => p.role === 'art'),
       artText: count(panels, (p) => p.role === 'art_text'),
+      systemWindow: count(panels, (p) => p.role === 'system_window'),
       text: count(panels, (p) => p.role === 'text'),
       decor: count(panels, (p) => p.role === 'decor'),
       credits: count(panels, (p) => p.role === 'credits'),
       artPanelsWithShots: count(panels, (p) => isArt(p) && p.shotIds.length > 0),
       artPanelsWithoutShots: count(panels, (p) => isArt(p) && p.shotIds.length === 0),
+      systemWindowPanelsWithShots: count(panels, (p) => p.role === 'system_window' && p.shotIds.length > 0),
+      systemWindowPanelsWithoutShots: count(panels, (p) => p.role === 'system_window' && p.shotIds.length === 0),
       shots: shots.length,
       shotsA: count(shots, (s) => s.tier === 'A'),
       shotsB: count(shots, (s) => s.tier === 'B'),
+      shotsSystemWindow: count(shots, (s) => s.focus === 'system_window'),
       shotsPan: count(shots, (s) => s.motion === 'pan'),
       shotsTextFree: count(shots, (s) => s.dialogueShare === 0),
       tallPanels: count(panels, (p) => p.tall),
@@ -176,12 +196,14 @@ export async function runPipeline(opts: RunOptions): Promise<Manifest> {
       faces: faces.length,
       persons: persons.length,
       textLines: count(text.lines, (l) => l.kind === 'text'),
+      systemLines: count(text.lines, (l) => l.kind === 'system'),
       sfxLines: count(text.lines, (l) => l.kind === 'sfx'),
       watermarkLines: count(text.lines, (l) => l.kind === 'watermark'),
       smallSiteLines: smallSiteCount,
       shotsWithWatermarks: count(shots, (s) => s.watermarks.length > 0),
       noiseLines: count(text.lines, (l) => l.kind === 'noise'),
       textBlocks: text.blocks.length,
+      systemWindows: text.systemWindows.length,
       enclosedBalloons: count(text.blocks, (b) => b.bubble !== null),
       crossPagePanels: count(panels, (p) => p.pages.length > 1),
     },
@@ -235,9 +257,16 @@ async function writeImages(
   shots: Shot[],
   outDir: string,
   progress: ProgressFn,
+  faces: Detection[] = [],
+  lines: Manifest['textLines'] = [],
 ): Promise<ChunkInfo[]> {
   const { width, height } = strip;
   const q = config.output.jpegQuality;
+  const repeatedMarks = lines.filter((l) => l.kind === 'watermark' && (l.why ?? '').startsWith('repeats'));
+  const isRepeatedStamp = (m: { x0: number; y0: number; x1: number; y1: number }) =>
+    repeatedMarks.some(
+      (r) => Math.max(0, Math.min(m.x1, r.x1) - Math.max(m.x0, r.x0)) * Math.max(0, Math.min(m.y1, r.y1) - Math.max(m.y0, r.y0)) > 0.5 * Math.max(1, (m.x1 - m.x0) * (m.y1 - m.y0)),
+    );
   for (const dir of ['strip', 'reader', 'video']) {
     await rm(path.join(outDir, dir), { recursive: true, force: true });
     await mkdir(path.join(outDir, dir), { recursive: true });
@@ -259,8 +288,19 @@ async function writeImages(
         const src = ((s.y0 + y) * width + s.x0) * 3;
         rgb.set(strip.rgb.subarray(src, src + w * 3), y * w * 3);
       }
-      const local = s.watermarks.map((m) => ({ x0: m.x0 - s.x0, y0: m.y0 - s.y0, x1: m.x1 - s.x0, y1: m.y1 - s.y0 }));
-      if (local.length) await blurMarks(rgb, w, h, local);
+      if (s.watermarks.length) {
+        const siteLocal = s.watermarks
+          .filter((m) => !isRepeatedStamp(m))
+          .map((m) => ({ x0: m.x0 - s.x0, y0: m.y0 - s.y0, x1: m.x1 - s.x0, y1: m.y1 - s.y0 }));
+        const stampLocal = s.watermarks
+          .filter((m) => isRepeatedStamp(m))
+          .map((m) => ({ x0: m.x0 - s.x0, y0: m.y0 - s.y0, x1: m.x1 - s.x0, y1: m.y1 - s.y0 }));
+        const localFaces = faces
+          .filter((f) => f.x1 > s.x0 && f.x0 < s.x1 && f.y1 > s.y0 && f.y0 < s.y1)
+          .map((f) => ({ x0: f.x0 - s.x0, y0: f.y0 - s.y0, x1: f.x1 - s.x0, y1: f.y1 - s.y0 }));
+        const expandedSite = siteLocal.length ? expandBadgeEmblems(rgb, w, h, siteLocal, width, localFaces) : [];
+        await blurMarks(rgb, w, h, [...expandedSite, ...stampLocal]);
+      }
       await sharp(rgb, { raw: { width: w, height: h, channels: 3 } }).jpeg({ quality: q }).toFile(path.join(outDir, 'video', s.file));
     });
 

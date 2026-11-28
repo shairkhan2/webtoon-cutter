@@ -80,6 +80,7 @@ for (const ch of chapters) {
         heads,
         persons,
         blocks: t.blocks,
+        systemWindows: m.systemWindows ?? [],
         lines: t.lines,
         frameLines: m.frameLines,
         pages: m.pages,

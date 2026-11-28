@@ -27,6 +27,7 @@ import type {
   ShotFocus,
   ShotFraming,
   ShotReject,
+  SystemWindow,
   TextBlock,
   TextLine,
 } from './types.ts';
@@ -39,6 +40,7 @@ export interface ShotInput {
   heads: Detection[];
   persons: Detection[];
   blocks: TextBlock[];
+  systemWindows?: SystemWindow[];
   lines: TextLine[];
   frameLines: FrameLine[];
   pages: PageInfo[];
@@ -192,8 +194,11 @@ function buildSubjects(input: ShotInput, band: Rect): Subject[] {
   const heads = input.heads.filter((h) => !dropped?.has(h)).map(clip).filter(keep);
   const persons = input.persons
     .filter((p) => p.y1 - p.y0 >= 0.08 * input.width)
-    .map(clip)
-    .filter(keep);
+    .map((p) => {
+      const rect = clip(p);
+      return rect && area(rect) > 0 ? { rect, score: p.score } : null;
+    })
+    .filter((x): x is { rect: Rect; score: number } => x !== null);
   const centerIn = (a: Rect, b: Rect) => {
     const cx = (a.x0 + a.x1) / 2;
     const cy = (a.y0 + a.y1) / 2;
@@ -212,8 +217,8 @@ function buildSubjects(input: ShotInput, band: Rect): Subject[] {
     let body: Rect | null = null;
     for (const [i, p] of persons.entries()) {
       if (usedPerson.has(i)) continue;
-      if (centerIn(head, p) && (head.y0 + head.y1) / 2 <= p.y0 + 0.6 * (p.y1 - p.y0)) {
-        body = p;
+      if (centerIn(head, p.rect) && (head.y0 + head.y1) / 2 <= p.rect.y0 + 0.6 * (p.rect.y1 - p.rect.y0)) {
+        body = p.rect;
         usedPerson.add(i);
         break;
       }
@@ -232,9 +237,11 @@ function buildSubjects(input: ShotInput, band: Rect): Subject[] {
   for (const [i, p] of persons.entries()) {
     if (usedPerson.has(i)) continue;
     // A second box around a character who already has a head is the same person, not a new one.
-    const owner = subjects.find((s) => s.head && (centerIn(s.head, p) || (s.body !== null && iou(s.body, p) > 0.3)));
-    if (owner) owner.body = owner.body ? union(owner.body, p) : p;
-    else subjects.push({ face: null, head: null, body: p, f: 0.12 * (p.y1 - p.y0), chin: p.y0 });
+    const owner = subjects.find((s) => s.head && (centerIn(s.head, p.rect) || (s.body !== null && iou(s.body, p.rect) > 0.3)));
+    if (owner) owner.body = owner.body ? union(owner.body, p.rect) : p.rect;
+    else if (p.score >= config.shots.bodyOnlyMinConf) {
+      subjects.push({ face: null, head: null, body: p.rect, f: 0.12 * (p.rect.y1 - p.rect.y0), chin: p.rect.y0 });
+    }
   }
   return subjects;
 }
@@ -274,6 +281,8 @@ class PanelPlanner {
   private readonly band: Rect;
   private readonly subjects: Subject[];
   private readonly zones: Rect[];
+  /** Extended balloon zones (starburst/wide/edge-bleeding) for shot masking, balloon area and clean edges. */
+  private readonly shotZones: Rect[];
   /** Zones of blocks R2a demoted: still offer side crops and edges, protect nothing. */
   private readonly formerZones: Rect[];
   private readonly formerLines: TextLine[];
@@ -282,6 +291,8 @@ class PanelPlanner {
   /** R1 floor: per subject, the highest detector confidence among the person boxes in its body box. */
   private readonly bodyConf: number[];
   private readonly dialogue: TextLine[];
+  private readonly systemLines: TextLine[];
+  private readonly systemWindows: SystemWindow[];
   private readonly sfx: TextLine[];
   private readonly marks: TextLine[];
   private readonly topLine: FrameLine | null;
@@ -306,6 +317,7 @@ class PanelPlanner {
     this.band = { x0: 0, y0: panel.contentY0, x1: input.width, y1: panel.contentY1 };
     this.subjects = buildSubjects(input, this.band);
     this.zones = input.blocks.map((b) => b.zone).filter((z) => intersect(z, this.band));
+    this.shotZones = input.blocks.map((b) => b.shotZone ?? b.zone).filter((z) => intersect(z, this.band));
     const inBand = (l: TextLine) => !!intersect(l, this.band);
     this.formerLines = input.lines.filter((l) => l.formerZone && inBand(l));
     this.formerZones = this.formerLines.map((l) => l.formerZone as Rect).filter((z) => intersect(z, this.band));
@@ -331,6 +343,11 @@ class PanelPlanner {
       return best;
     });
     this.dialogue = input.lines.filter((l) => l.kind === 'text' && inBand(l));
+    this.systemLines = input.lines.filter((l) => l.kind === 'system' && inBand(l));
+    this.systemWindows = (input.systemWindows ?? []).filter((sw) => {
+      const ov = intersect(sw.zone, this.band);
+      return ov !== null && ov.y1 - ov.y0 >= this.cfg.minSubjectInside * Math.max(1, sw.zone.y1 - sw.zone.y0);
+    });
     this.sfx = input.lines.filter((l) => l.kind === 'sfx' && inBand(l));
     this.marks = input.lines.filter((l) => l.kind === 'watermark' && inBand(l));
     this.topLine = panel.top === 'border' ? slantedBorder(input.frameLines, panel.contentY0, this.W) : null;
@@ -350,10 +367,10 @@ class PanelPlanner {
     const cols = d.cols;
     const tol = config.text.balloonTolerance;
     const blocks = this.input.blocks
-      .filter((b) => intersect(b.zone, this.band))
+      .filter((b) => intersect(b.shotZone ?? b.zone, this.band))
       .map((b) => {
         const bgs = b.lines.map((i) => this.input.lines[i]?.bg).filter((v): v is number => typeof v === 'number');
-        return { zone: b.zone, text: b.text, bg: bgs.length ? median(bgs) : 245 };
+        return { zone: b.shotZone ?? b.zone, text: b.text, bg: bgs.length ? median(bgs) : 245 };
       });
     const W1 = cols + 1;
     const sat = new Int32Array(W1 * (rows + 1));
@@ -410,6 +427,10 @@ class PanelPlanner {
         if (!r || r.x1 <= x0 || r.x0 >= x1) continue;
         for (let cy = Math.floor(r.y0 / s); cy < Math.ceil(r.y1 / s); cy++) if (cy >= cy0 && cy < cy1) out[cy - cy0] = 1;
       }
+    }
+    for (const sw of this.systemWindows) {
+      if (sw.zone.x1 <= x0 || sw.zone.x0 >= x1) continue;
+      for (let cy = Math.floor(sw.zone.y0 / s); cy < Math.ceil(sw.zone.y1 / s); cy++) if (cy >= cy0 && cy < cy1) out[cy - cy0] = 1;
     }
     this.busyCache.set(key, out);
     return out;
@@ -532,14 +553,28 @@ class PanelPlanner {
         if (!s.head) natTops.push(s.body.y0 - 0.02 * W);
       }
     }
-    for (const z of [...this.zones, ...this.formerZones]) {
-      bottoms.push(z.y0 - c.padAbove * W);
-      tops.push(z.y1 + c.padBelow * W);
+    for (const z of [...this.zones, ...this.shotZones, ...this.formerZones]) {
+      const bEdge = z.y0 - c.padAbove * W;
+      const tEdge = z.y1 + c.padBelow * W;
+      bottoms.push(bEdge);
+      tops.push(tEdge);
+      // Clean edges right below a top balloon or above a bottom balloon are natural art boundaries
+      // for tall continuous tracking shots.
+      natBottoms.push(bEdge);
+      natTops.push(tEdge);
     }
     // Edges inside a balloon but clear of its lettering: a little balloon edge, no text.
     for (const l of [...this.dialogue, ...this.formerLines]) {
       bottoms.push(l.y0 - 6);
       tops.push(l.y1 + 6);
+    }
+    // Offer clean edges around overlaid system windows so art shots can include or clear them cleanly.
+    const swPad = config.systemWindows.shotPad * W;
+    for (const sw of this.systemWindows) {
+      tops.push(sw.zone.y0 - swPad, sw.zone.y1 + swPad);
+      bottoms.push(sw.zone.y0 - swPad, sw.zone.y1 + swPad);
+      natTops.push(sw.zone.y0 - swPad);
+      natBottoms.push(sw.zone.y1 + swPad);
     }
     // Edges at watermarks are options too (a watermark often sits where the art ends); they cost
     // nothing to pass through, so a shot only stops there when that is better anyway.
@@ -624,7 +659,15 @@ class PanelPlanner {
           }
           const below = s.f >= c.closeUpFace * frameH ? c.minBelowChinCloseUp : c.minBelowChin;
           if (r.y1 < this.band.y1 - 4 && r.y1 < s.chin + below * s.f) return { reject: 'cuts_chin' };
-          for (const z of this.zones) if (inter(z, s.face) > 0.15 * area(s.face)) return { reject: 'dialogue_on_face' };
+          const face = s.face;
+          // Measure actual balloon fill pixels (and direct lettering overlap) on the face so an
+          // oval balloon's empty rectangular bounding-box corner never falsely rejects a clean face.
+          if (
+            this.balloonArea(face) > 0.15 * area(face) ||
+            this.dialogue.some((l) => inter(l, face) > 0.08 * area(face))
+          ) {
+            return { reject: 'dialogue_on_face' };
+          }
           faces++;
           people++;
           who.push(i);
@@ -703,10 +746,22 @@ class PanelPlanner {
     const bigFace = mainFace !== null && mainFace.y1 - mainFace.y0 >= c.minFaceHeight * W;
     if (people > 0) {
       const subjectArea = faceArea + 0.25 * bodyArea;
+      const vsFaceLimit = people >= 2 || screens >= 2.2 ? Math.max(c.maxDialogueVsFace, 1.35) : c.maxDialogueVsFace;
       if (dialogueShare > c.maxDialogueShare) return { reject: 'too_much_dialogue', note: `balloon ${pct(dialogueShare)} of box` };
-      if (bigFace && D > c.maxDialogueVsFace * subjectArea + 1) return { reject: 'too_much_dialogue', note: `balloon ${(D / Math.max(1, subjectArea)).toFixed(1)}x subject` };
+      if (bigFace && D > vsFaceLimit * subjectArea + 1) return { reject: 'too_much_dialogue', note: `balloon ${(D / Math.max(1, subjectArea)).toFixed(1)}x subject` };
     } else if (dialogueShare > c.maxDialogueShareBroll) return { reject: 'too_much_dialogue', note: `b-roll balloon ${pct(dialogueShare)}` };
-    if (dialogueLines > c.maxDialogueLines) return { reject: 'dialogue_text', note: `${dialogueLines} lines` };
+    // Scale allowed dialogue lines smoothly on medium-tall & multi-person compositions when balloon
+    // share stays compact: a speech bubble sitting in the middle of a character, crowd, or object
+    // should not force slicing one cohesive tracking scene into two cramped boxes.
+    const maxLines =
+      people >= 2 && screens >= 2.0 && dialogueShare <= 0.2
+        ? Math.max(c.maxDialogueLines, 8)
+        : people >= 2 && screens >= 1.5 && dialogueShare <= 0.18
+          ? Math.max(c.maxDialogueLines, 6)
+          : screens >= 2.2 && dialogueShare <= 0.18
+            ? Math.max(c.maxDialogueLines, 6)
+            : c.maxDialogueLines;
+    if (dialogueLines > maxLines) return { reject: 'dialogue_text', note: `${dialogueLines} lines` };
 
     // Empty stretches.
     const busy = this.busyRows(r.x0, r.x1);
@@ -758,19 +813,28 @@ class PanelPlanner {
       }
     } else {
       if (fragment) return { reject: 'no_focus' };
+      const shownWins = this.systemWindows.filter((sw) => inter(sw.zone, r) >= 0.9 * Math.max(1, area(sw.zone)));
       const d = this.signs.of(r);
       const busyArea = this.detail.of(r).busyArea; // busy checks keep the fully masked map
-      if (
-        d.iso < c.detailIso ||
-        d.contrast < c.detailContrast ||
-        busyArea < c.minDetailBusy * area(r) ||
-        busyArea < c.minDetailFrames * frameH * w
-      ) {
-        return { reject: 'no_focus' };
+      if (shownWins.length) {
+        focus = 'system_window';
+        const winRect = shownWins.map((sw) => sw.zone).reduce(union);
+        const clipped = intersect(winRect, r) ?? r;
+        focusValue = Math.max(config.systemWindows.baseScore, 0.3 + 0.3 * Math.min(1, Math.max(0, d.iso - c.detailIso) / 0.02));
+        focusPoint = { x: Math.round((clipped.x0 + clipped.x1) / 2), y: Math.round((clipped.y0 + clipped.y1) / 2) };
+      } else {
+        if (
+          d.iso < c.detailIso ||
+          d.contrast < c.detailContrast ||
+          busyArea < c.minDetailBusy * area(r) ||
+          busyArea < c.minDetailFrames * frameH * w
+        ) {
+          return { reject: 'no_focus' };
+        }
+        focus = 'detail';
+        focusValue = 0.3 + 0.3 * Math.min(1, (d.iso - c.detailIso) / 0.02);
+        focusPoint = d.centre;
       }
-      focus = 'detail';
-      focusValue = 0.3 + 0.3 * Math.min(1, (d.iso - c.detailIso) / 0.02);
-      focusPoint = d.centre;
     }
 
     // Framing quality.
@@ -779,12 +843,76 @@ class PanelPlanner {
       if (!onFramingLine) q *= 1 - c.framingCost;
       q *= 1 - 0.4 * hairTrim;
       if (faceNearEdge) q *= 0.85;
+      // Avoid stretching a face shot far below every shown person's body/extent into empty
+      // chair/legs/gutter just to fill extra height when tighter framing already shows everyone.
+      // Count any overlapping lower-body person box (>= 0.4) in this panel so detected lower legs
+      // aren't miscounted as empty space.
+      const shownBodies = who.map((idx) => this.subjects[idx].body).filter((b): b is Rect => b !== null);
+      if (shownBodies.length > 0) {
+        const lowerLegs = this.input.persons
+          .filter((p) => p.score >= 0.4 && p.y0 < this.band.y1 && p.y1 > this.band.y0 && p.y0 < r.y1 && p.y1 > r.y0)
+          .map((p) => Math.min(this.band.y1, p.y1));
+        const maxSubjectY1 = Math.max(
+          ...shownBodies.map((b) => b.y1),
+          ...lowerLegs,
+          ...who.map((idx) => {
+            const s = this.subjects[idx];
+            return s.body ? s.body.y1 : s.chin + 3.0 * s.f;
+          }),
+        );
+        const excessBelow = r.y1 - maxSubjectY1;
+        if (excessBelow > 0.35 * W) {
+          q *= 1 - 0.35 * Math.min(1, (excessBelow - 0.35 * W) / (0.8 * W));
+        }
+      }
     }
     if (bodyCut > 0) q *= 1 - c.bodyCutCost * Math.min(1, bodyCut);
-    // A little text costs a little: the box should not shrink and lose art to leave a balloon out.
-    q *= 1 - c.balloonCost * dialogueShare;
-    q *= 1 - c.lineCost * dialogueLines;
+    // A little text costs a little: split balloon cost between edge bubbles (sitting at r.y0/r.y1
+    // with no face beside them, so shots stop cleanly before top/bottom text margins) and interior
+    // bubbles (in the middle of a character, crowd, or object, so one cohesive tracking shot wins
+    // instead of slicing into two boxes or chopping legs off).
+    const edgeMargin = 0.08 * h;
+    let edgeArea = 0;
+    let edgeLines = 0;
+    let slicedBubble = false;
+    for (const b of this.input.blocks) {
+      const z = b.shotZone ?? b.zone;
+      const ov = intersect(z, r);
+      if (!ov) continue;
+      if (b.bubble) {
+        const bov = intersect(b.bubble, r);
+        if (bov) {
+          const bhFrac = (bov.y1 - bov.y0) / Math.max(1, b.bubble.y1 - b.bubble.y0);
+          const hasLine = b.lines.some((li) => {
+            const l = this.input.lines[li];
+            return l && l.kind === 'text' && inter(l, r) / Math.max(1, area(l)) >= 0.95;
+          });
+          if (!hasLine && bhFrac > 0.18 && bhFrac < 0.85) slicedBubble = true;
+        }
+      }
+      const ovShare = area(ov) / Math.max(1, area(z));
+      if (ovShare < 0.5) continue;
+      const atTop = z.y0 <= r.y0 + edgeMargin;
+      const atBot = z.y1 >= r.y1 - edgeMargin;
+      if (!atTop && !atBot) continue;
+      const besideFace = this.subjects.some((s) => s.face && s.face.y1 > z.y0 && s.face.y0 < z.y1);
+      if (besideFace) continue;
+      edgeArea += this.balloonArea(ov);
+      for (const li of b.lines) {
+        const l = this.input.lines[li];
+        if (l && l.kind === 'text' && inter(l, r) / Math.max(1, area(l)) >= 0.95) edgeLines++;
+      }
+    }
+    const edgeShare = Math.min(dialogueShare, edgeArea / area(r));
+    const midShare = Math.max(0, dialogueShare - edgeShare);
+    const midLines = Math.max(0, dialogueLines - edgeLines);
+    q *= 1 - (c.balloonCost * edgeShare + 0.5 * c.balloonCost * midShare);
+    q *= 1 - (c.lineCost * edgeLines + 0.45 * c.lineCost * midLines);
+    if (slicedBubble) q *= 0.88;
     if (sliver) q *= 0.95;
+    // Gently prefer boxes that keep overlaid system windows whole (or clear them cleanly) rather than bisecting them.
+    if (this.systemLines.some((l) => { const s = inter(l, r) / Math.max(1, area(l)); return s > 0.15 && s < 0.95; })) q *= 0.9;
+    if (this.systemWindows.some((sw) => { const s = inter(sw.zone, r) / Math.max(1, area(sw.zone)); return s > 0.1 && s < 0.85; })) q *= 0.88;
     if (emptyShare > 0.4) q *= 1 - (emptyShare - 0.4);
     const sfxShare = this.sfx.reduce((s, l) => s + inter(l, r), 0) / area(r);
     if (sfxShare > 0.3) q *= 0.8;
@@ -793,14 +921,15 @@ class PanelPlanner {
       .filter((m) => inter(m, r) > 0)
       .map((m) => ({ x0: Math.max(m.x0, r.x0), y0: Math.max(m.y0, r.y0), x1: Math.min(m.x1, r.x1), y1: Math.min(m.y1, r.y1) }));
     // Size: a shot shows as much of the panel's art as the box holds (people shots get this after
-    // the base score, below). Past 9:16 it costs a little, so the box stays 9:16 unless it gains.
-    const sizeReward = 1 - c.artWeight + c.artWeight * this.artKeptSide(r);
-    if (focus === 'detail') q *= sizeReward;
+    // the base score, below). Balloon fill does not count as kept art, so extending a shot into a
+    // balloon tail never wins on size. Past 9:16 it costs a little, so the box stays 9:16 unless it gains.
+    const sizeReward = 1 - c.artWeight + c.artWeight * this.artKeptSide(r) * Math.max(0, 1 - dialogueShare);
+    if (focus === 'detail' || focus === 'system_window') q *= sizeReward;
     if (screens > SWEET_SCREENS) q *= 1 - c.overCost * (screens / SWEET_SCREENS - 1);
     q *= 0.85 + 0.15 * (w / W);
-    q *= 0.7 + 0.3 * this.coverage(r, focus === 'detail' ? null : who);
+    q *= 0.7 + 0.3 * this.coverage(r, focus === 'detail' || focus === 'system_window' ? null : who);
     const baseScore = focusValue * Math.max(0, q);
-    const tier: 'A' | 'B' = focus === 'detail' ? 'B' : 'A';
+    const tier: 'A' | 'B' = focus === 'detail' || focus === 'system_window' ? 'B' : 'A';
     if (baseScore < (tier === 'A' ? c.minScoreA : c.minScoreB)) return { reject: 'no_focus' };
     const score = tier === 'A' ? baseScore * sizeReward : baseScore;
 
@@ -810,7 +939,13 @@ class PanelPlanner {
     } else if (focus === 'body') framing = 'full';
 
     const why = [
-      focus === 'face' ? `${faces} face${faces > 1 ? 's' : ''}` : focus === 'body' ? 'body, no face visible' : 'drawn detail',
+      focus === 'face'
+        ? `${faces} face${faces > 1 ? 's' : ''}`
+        : focus === 'body'
+          ? 'body, no face visible'
+          : focus === 'system_window'
+            ? 'system window'
+            : 'drawn detail',
       framing.replace('_', ' '),
       hairTrim > 0.05 ? `hair trimmed ${Math.round(hairTrim * 100)}%` : '',
       dialogueShare > 0.005 ? `${Math.round(dialogueShare * 100)}% balloon` : '',
@@ -946,7 +1081,14 @@ class PanelPlanner {
         if (c.y0 < lo || c.y1 > hi || (best && c.score <= best.score)) continue;
         if (need.every((k) => c.who.includes(k))) best = c;
       }
-      if (best && best.score >= this.cfg.mergeFloor * Math.max(a.score, b.score)) {
+      // If splitting a & b bisects a continuous foreground person across the cut (e.g. upper torso in
+      // shot a and headless legs in shot b, or guards split from the seated protagonist), strongly
+      // prefer merging into one cohesive shot.
+      const bisectsPerson = this.input.persons.some(
+        (pr) => pr.score >= 0.6 && pr.y0 < a.y1 - 0.1 * this.W && pr.y1 > b.y0 + 0.1 * this.W,
+      );
+      const floor = bisectsPerson ? Math.min(this.cfg.mergeFloor, 0.65) : this.cfg.mergeFloor;
+      if (best && best.score >= floor * Math.max(a.score, b.score)) {
         out.splice(i, 2, best);
         i = Math.max(0, i - 1);
       } else i++;
@@ -966,6 +1108,380 @@ class PanelPlanner {
    * Why no shot was found: the reason that rejected the largest candidate. Size reasons only count
    * when nothing else was found (a panel too short for any frame).
    */
+  mainReject(): ShotReject {
+    const size = new Set<ShotReject>(['too_small', 'too_long', 'crosses_border']);
+    let best: ShotReject | null = null;
+    let bestArea = -1;
+    for (const pass of [false, true]) {
+      for (const [reason, a] of this.rejectArea) {
+        if ((pass || !size.has(reason)) && a > bestArea) {
+          best = reason;
+          bestArea = a;
+        }
+      }
+      if (best) return best;
+    }
+    return 'no_focus';
+  }
+}
+
+/**
+ * Dedicated video shot planner for manhwa/webtoon system-window panels (and art panels whose only
+ * clear focus is a system window). Keeps each system window whole (never slicing through its lines
+ * or frame unless a single window is taller than the maximum shot box), allows compact notification
+ * popups via `config.systemWindows.minScreens`, and applies dialogue limits only to real speech
+ * balloons (`input.blocks` / `kind === 'text'`), never to the system window itself.
+ */
+class SystemWindowPlanner {
+  private readonly cfg = config.shots;
+  private readonly swCfg = config.systemWindows;
+  private readonly W: number;
+  private readonly band: Rect;
+  private readonly outerBand: Rect;
+  private readonly windows: SystemWindow[];
+  private readonly sysLines: TextLine[];
+  private readonly zones: Rect[];
+  private readonly dialogue: TextLine[];
+  private readonly sfx: TextLine[];
+  private readonly marks: TextLine[];
+  private readonly topLine: FrameLine | null;
+  private readonly bottomLine: FrameLine | null;
+  private readonly rejectArea = new Map<ShotReject, number>();
+  private balloons: { sat: Int32Array; cy0: number; cols: number; rows: number } | null = null;
+  private readonly input: ShotInput;
+  private readonly detail: DetailIndex;
+
+  constructor(input: ShotInput, detail: DetailIndex, panel: Panel) {
+    this.input = input;
+    this.detail = detail;
+    this.W = input.width;
+    this.band = { x0: 0, y0: panel.contentY0, x1: input.width, y1: panel.contentY1 };
+    this.outerBand = { x0: 0, y0: panel.y0, x1: input.width, y1: panel.y1 };
+    const inBand = (r: Rect) => !!intersect(r, this.band);
+    this.windows = (input.systemWindows ?? []).filter((sw) => {
+      const ov = intersect(sw.zone, this.band);
+      return ov !== null && ov.y1 - ov.y0 >= 0.3 * Math.max(1, sw.zone.y1 - sw.zone.y0);
+    });
+    this.sysLines = input.lines.filter((l) => l.kind === 'system' && inBand(l));
+    this.zones = input.blocks.map((b) => b.zone).filter(inBand);
+    this.dialogue = input.lines.filter((l) => l.kind === 'text' && inBand(l));
+    this.sfx = input.lines.filter((l) => l.kind === 'sfx' && inBand(l));
+    this.marks = input.lines.filter((l) => l.kind === 'watermark' && inBand(l));
+    this.topLine = panel.top === 'border' ? slantedBorder(input.frameLines, panel.contentY0, this.W) : null;
+    this.bottomLine = panel.bottom === 'border' ? slantedBorder(input.frameLines, panel.contentY1, this.W) : null;
+  }
+
+  private balloonTable(): { sat: Int32Array; cy0: number; cols: number; rows: number } {
+    const d = this.input.detail;
+    const s = d.size;
+    const cy0 = Math.floor(this.outerBand.y0 / s);
+    const rows = Math.max(0, Math.min(d.rows, Math.ceil(this.outerBand.y1 / s)) - cy0);
+    const cols = d.cols;
+    const tol = config.text.balloonTolerance;
+    const blocks = this.input.blocks
+      .filter((b) => intersect(b.shotZone ?? b.zone, this.outerBand))
+      .map((b) => {
+        const bgs = b.lines.map((i) => this.input.lines[i]?.bg).filter((v): v is number => typeof v === 'number');
+        return { zone: b.shotZone ?? b.zone, text: b.text, bg: bgs.length ? median(bgs) : 245 };
+      });
+    const W1 = cols + 1;
+    const sat = new Int32Array(W1 * (rows + 1));
+    for (let y = 0; y < rows; y++) {
+      const py = (cy0 + y + 0.5) * s;
+      for (let x = 0; x < cols; x++) {
+        const px = (x + 0.5) * s;
+        let on = 0;
+        for (const b of blocks) {
+          const z = b.zone;
+          if (px < z.x0 || px >= z.x1 || py < z.y0 || py >= z.y1) continue;
+          const t = b.text;
+          const inText = px >= t.x0 && px < t.x1 && py >= t.y0 && py < t.y1;
+          if (inText || Math.abs(d.mean[(cy0 + y) * cols + x] - b.bg) <= tol) {
+            on = 1;
+            break;
+          }
+        }
+        const i = (y + 1) * W1 + (x + 1);
+        sat[i] = on + sat[i - 1] + sat[i - W1] - sat[i - W1 - 1];
+      }
+    }
+    return { sat, cy0, cols, rows };
+  }
+
+  private balloonArea(r: Rect): number {
+    const t = (this.balloons ??= this.balloonTable());
+    const s = this.input.detail.size;
+    const x0 = Math.max(0, Math.ceil(r.x0 / s - 0.5));
+    const x1 = Math.min(t.cols, Math.ceil(r.x1 / s - 0.5));
+    const y0 = Math.max(0, Math.ceil(r.y0 / s - 0.5) - t.cy0);
+    const y1 = Math.min(t.rows, Math.ceil(r.y1 / s - 0.5) - t.cy0);
+    if (x1 <= x0 || y1 <= y0) return 0;
+    const W1 = t.cols + 1;
+    return (t.sat[y1 * W1 + x1] - t.sat[y0 * W1 + x1] - t.sat[y1 * W1 + x0] + t.sat[y0 * W1 + x0]) * s * s;
+  }
+
+  private xRanges(): [number, number][] {
+    const W = this.W;
+    const minW = this.cfg.minWidth * W;
+    const pad = this.cfg.padSide * W;
+    const out: [number, number][] = [[0, W]];
+    for (const z of this.zones) {
+      if (z.x0 - pad >= minW) out.push([0, Math.floor(z.x0 - pad)]);
+      if (W - (z.x1 + pad) >= minW) out.push([Math.ceil(z.x1 + pad), W]);
+    }
+    for (const m of this.marks) {
+      if (m.x1 >= 0.9 * W && m.x0 - 4 >= minW) out.push([0, m.x0 - 4]);
+      if (m.x0 <= 0.1 * W && W - m.x1 - 4 >= minW) out.push([m.x1 + 4, W]);
+    }
+    return [...new Map(out.map((r) => [`${r[0]}:${r[1]}`, r])).values()];
+  }
+
+  private edges(): { tops: number[]; bottoms: number[]; naturalTops: Set<number>; naturalBottoms: Set<number>; tallWindow: boolean } {
+    const { y0: O0, y1: O1 } = this.outerBand;
+    const { y0: P0, y1: P1 } = this.band;
+    const W = this.W;
+    const c = this.cfg;
+    const swPad = this.swCfg.shotPad * W;
+    const tops = [O0, P0];
+    const bottoms = [O1, P1];
+    const natTops = [O0, P0];
+    const natBottoms = [O1, P1];
+    const maxBoxH = LARGEST_SCREENS * c.frameAspect * W;
+    let tallWindow = false;
+    for (const sw of this.windows) {
+      tops.push(sw.zone.y0 - swPad, sw.zone.y0);
+      bottoms.push(sw.zone.y1, sw.zone.y1 + swPad);
+      natTops.push(sw.zone.y0 - swPad, sw.zone.y0);
+      natBottoms.push(sw.zone.y1, sw.zone.y1 + swPad);
+      if (sw.zone.y1 - sw.zone.y0 > maxBoxH) tallWindow = true;
+    }
+    if (tallWindow) {
+      for (const l of this.sysLines) {
+        tops.push(l.y0 - 4, l.y1 + 4);
+        bottoms.push(l.y0 - 4, l.y1 + 4);
+      }
+    }
+    for (const z of this.zones) {
+      bottoms.push(z.y0 - c.padAbove * W);
+      tops.push(z.y1 + c.padBelow * W);
+    }
+    for (const l of this.dialogue) {
+      bottoms.push(l.y0 - 6);
+      tops.push(l.y1 + 6);
+    }
+    if (this.topLine) {
+      const y = Math.max(this.topLine.yLeft, this.topLine.yRight) + 4;
+      tops.push(y);
+      natTops.push(y);
+    }
+    if (this.bottomLine) {
+      const y = Math.min(this.bottomLine.yLeft, this.bottomLine.yRight) - 4;
+      bottoms.push(y);
+      natBottoms.push(y);
+    }
+    const snap = (v: number) => Math.round(Math.min(O1, Math.max(O0, v)));
+    const clean = (list: number[]) => {
+      const sorted = [...new Set(list.map(snap))].sort((a, b) => a - b);
+      const out: number[] = [];
+      for (const v of sorted) if (!out.length || v - out[out.length - 1] >= 6) out.push(v);
+      return out;
+    };
+    const natural = (cleaned: number[], raw: number[]) => {
+      const r = raw.map(snap);
+      return new Set(cleaned.filter((v) => r.some((u) => Math.abs(u - v) < 6)));
+    };
+    const t = clean(tops);
+    const b = clean(bottoms);
+    return { tops: t, bottoms: b, naturalTops: natural(t, natTops), naturalBottoms: natural(b, natBottoms), tallWindow };
+  }
+
+  private evaluate(r: Rect): Evaluation {
+    const c = this.cfg;
+    const swc = this.swCfg;
+    const W = this.W;
+    const w = r.x1 - r.x0;
+    const h = r.y1 - r.y0;
+    const frameH = c.frameAspect * w;
+    const screens = h / frameH;
+    if (w < c.minWidth * W - 1) return { reject: 'too_small' };
+    if (screens > LARGEST_SCREENS * 1.002) return { reject: 'too_long' };
+
+    let beyond = 0;
+    if (this.topLine) beyond += areaBeyond(r, this.topLine, W, true);
+    if (this.bottomLine) beyond += areaBeyond(r, this.bottomLine, W, false);
+    if (beyond > c.maxNeighbourShare * area(r)) return { reject: 'crosses_border' };
+
+    // System-window integrity: never slice a system line or bisect a window that fits in one box.
+    for (const l of this.sysLines) {
+      const share = inter(l, r) / Math.max(1, area(l));
+      if (share > 0.15 && share < 0.95) return { reject: 'no_focus', note: 'edge through system line' };
+    }
+    const shown: SystemWindow[] = [];
+    for (const sw of this.windows) {
+      // Clip loose padding to the panel band so gutter padding extending past a compact standalone
+      // window panel does not make the whole panel reject itself as "cuts system window".
+      const effZone = intersect(sw.zone, this.outerBand) ?? sw.zone;
+      const share = inter(effZone, r) / Math.max(1, area(effZone));
+      const fits = effZone.y1 - effZone.y0 <= LARGEST_SCREENS * frameH;
+      if (fits && share > 0.08 && share < 0.9) return { reject: 'no_focus', note: 'cuts system window' };
+      if (share >= 0.9 || (!fits && share >= 0.25 && inter(sw.text, r) > 0)) shown.push(sw);
+    }
+    if (!shown.length) return { reject: 'no_focus' };
+
+    const wholePanel = h >= 0.9 * (this.band.y1 - this.band.y0);
+    const shownRect = shown.map((sw) => intersect(sw.zone, this.outerBand) ?? sw.zone).reduce(union);
+    const wholeWindow = shown.every((sw) => {
+      const ez = intersect(sw.zone, this.outerBand) ?? sw.zone;
+      return inter(ez, r) >= 0.9 * area(ez);
+    });
+    const minScreens = wholePanel || wholeWindow ? swc.minScreens : c.minScreens;
+    if (screens < minScreens) return { reject: 'too_small' };
+
+    // Real dialogue balloons are still checked strictly (system windows do not count as dialogue).
+    const D = this.balloonArea(r);
+    const dialogueShare = D / area(r);
+    let dialogueLines = 0;
+    let sliver = false;
+    for (const l of this.dialogue) {
+      const share = inter(l, r) / Math.max(1, area(l));
+      if (share > 0.15 && share < 0.95) return { reject: 'dialogue_text', note: 'edge through a line' };
+      if (share >= 0.95) dialogueLines++;
+      else if (share > 0.01) sliver = true;
+    }
+    if (dialogueShare > swc.maxDialogueShare) {
+      return { reject: 'too_much_dialogue', note: `balloon ${Math.round(dialogueShare * 100)}% of system window shot` };
+    }
+    if (dialogueLines > c.maxDialogueLines) return { reject: 'dialogue_text', note: `${dialogueLines} lines` };
+
+    // Empty stretches outside system windows and drawn detail.
+    const size = this.detail.size;
+    let run = 0;
+    let maxRun = 0;
+    let empty = 0;
+    let rowsN = 0;
+    for (let cy = Math.floor(r.y0 / size); cy < Math.ceil(r.y1 / size); cy++) {
+      rowsN++;
+      const rowY0 = cy * size;
+      const rowY1 = (cy + 1) * size;
+      const inWin = this.windows.some((sw) => sw.zone.y1 > rowY0 && sw.zone.y0 < rowY1 && sw.zone.x1 > r.x0 && sw.zone.x0 < r.x1);
+      const hasDetail = !inWin && this.detail.of({ x0: r.x0, y0: rowY0, x1: r.x1, y1: rowY1 }).busyArea >= 0.05 * w * size;
+      if (inWin || hasDetail) run = 0;
+      else {
+        empty++;
+        maxRun = Math.max(maxRun, ++run);
+      }
+    }
+    if ((maxRun * size) / frameH > c.maxEmptyScreens) return { reject: 'empty_stretch' };
+    const emptyShare = rowsN ? empty / rowsN : 0;
+
+    const shownArea = shown.reduce((s, sw) => s + inter(sw.zone, r), 0);
+    const totalWinArea = this.windows.reduce((s, sw) => s + Math.max(1, area(sw.zone)), 0);
+    const winCoverage = Math.min(1, shownArea / Math.max(1, totalWinArea));
+    const fillShare = Math.min(1, shownArea / Math.max(1, area(r)));
+    const avgConf = shown.reduce((s, sw) => s + sw.score, 0) / shown.length;
+    const focusValue = swc.baseScore * (0.85 + 0.15 * avgConf);
+
+    let q = 1;
+    q *= 0.65 + 0.35 * winCoverage;
+    q *= 0.8 + 0.2 * Math.min(1, fillShare / 0.45);
+    const padded = r.y0 <= Math.max(this.outerBand.y0, shownRect.y0 - 4) && r.y1 >= Math.min(this.outerBand.y1, shownRect.y1 + 4);
+    if (!padded) q *= 0.95;
+    // When a standalone system-window panel has no dialogue balloons and fits comfortably in one
+    // shot, gently prefer showing the whole panel so ornate corner/header flourishes are never clipped.
+    if (this.zones.length === 0 && wholePanel && screens <= SWEET_SCREENS) q *= 1.04;
+    q *= 1 - c.balloonCost * dialogueShare;
+    q *= 1 - c.lineCost * dialogueLines;
+    if (sliver) q *= 0.95;
+    if (emptyShare > 0.45) q *= 1 - 0.8 * (emptyShare - 0.45);
+    const sfxShare = this.sfx.reduce((s, l) => s + inter(l, r), 0) / area(r);
+    if (sfxShare > 0.3) q *= 0.8;
+    if (screens > SWEET_SCREENS) q *= 1 - c.overCost * (screens / SWEET_SCREENS - 1);
+    q *= 0.85 + 0.15 * (w / W);
+
+    const score = focusValue * Math.max(0, q);
+    if (score < c.minScoreB) return { reject: 'no_focus' };
+
+    const watermarks = this.marks
+      .filter((m) => inter(m, r) > 0)
+      .map((m) => ({ x0: Math.max(m.x0, r.x0), y0: Math.max(m.y0, r.y0), x1: Math.min(m.x1, r.x1), y1: Math.min(m.y1, r.y1) }));
+    const clippedFocus = intersect(shownRect, r) ?? r;
+    const focusPoint = {
+      x: Math.round((clippedFocus.x0 + clippedFocus.x1) / 2),
+      y: Math.round((clippedFocus.y0 + clippedFocus.y1) / 2),
+    };
+    const why = [
+      shown.length > 1 ? `${shown.length} system windows` : 'system window',
+      dialogueShare > 0.005 ? `${Math.round(dialogueShare * 100)}% balloon` : '',
+      w < W - 1 ? 'side crop' : '',
+      watermarks.length ? 'watermark blurred' : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    return {
+      x0: r.x0,
+      y0: r.y0,
+      x1: r.x1,
+      y1: r.y1,
+      score: r3(score),
+      tier: 'B',
+      focus: 'system_window',
+      framing: 'wide',
+      screens: Math.round(screens * 100) / 100,
+      focusPoint,
+      faces: 0,
+      people: 0,
+      dialogueShare: r3(dialogueShare),
+      dialogueLines,
+      sfxShare: r3(sfxShare),
+      emptyShare: r3(emptyShare),
+      watermarks,
+      why,
+      who: [],
+      base: score,
+    };
+  }
+
+  plan(): Candidate[] {
+    if (!this.windows.length) return [];
+    const { tops, bottoms, naturalTops, naturalBottoms, tallWindow } = this.edges();
+    const { y0: O0, y1: O1 } = this.outerBand;
+    const cands: Candidate[] = [];
+    const seen = new Set<string>();
+    const reject = (reason: ShotReject, r: Rect) => this.rejectArea.set(reason, Math.max(this.rejectArea.get(reason) ?? 0, area(r)));
+    const tryRect = (r: Rect) => {
+      if (r.y1 - r.y0 < 16) return;
+      const key = `${r.x0}:${r.y0}:${r.x1}:${r.y1}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const over = r.y1 - r.y0 > SWEET_SCREENS * this.cfg.frameAspect * (r.x1 - r.x0) * 1.002;
+      if (over && !(naturalTops.has(r.y0) && naturalBottoms.has(r.y1))) return reject('too_long', r);
+      const e = this.evaluate(r);
+      if ('reject' in e) reject(e.reject, r);
+      else cands.push(e);
+    };
+    for (const [x0, x1] of this.xRanges()) {
+      const fh = this.cfg.frameAspect * (x1 - x0);
+      for (const y0 of tops) {
+        for (const y1 of bottoms) tryRect({ x0, y0, x1, y1 });
+        if (tallWindow) for (const k of WINDOW_SCREENS) tryRect({ x0, y0, x1, y1: Math.min(O1, Math.round(y0 + k * fh)) });
+      }
+      if (tallWindow) {
+        for (const y1 of bottoms) {
+          for (const k of WINDOW_SCREENS) tryRect({ x0, y0: Math.max(O0, Math.round(y1 - k * fh)), x1, y1 });
+        }
+      }
+    }
+    return pickShots(cands, Math.min(0.35, this.cfg.extraShotCost));
+  }
+
+  explain(r: Rect): { reject: ShotReject; note?: string } | { score: number; base: number; why: string; parts: string } {
+    const e = this.evaluate(r);
+    if ('reject' in e) return e;
+    const parts = `system_window balloon ${r3(e.dialogueShare)} lines ${e.dialogueLines} empty ${e.emptyShare}`;
+    return { score: e.score, base: e.base, why: e.why, parts };
+  }
+
   mainReject(): ShotReject {
     const size = new Set<ShotReject>(['too_small', 'too_long', 'crosses_border']);
     let best: ShotReject | null = null;
@@ -1047,18 +1563,51 @@ function maskLettering(d: DetailMap, boxes: Rect[]): DetailMap {
  */
 function signsIndex(input: ShotInput, masked: DetailIndex): DetailIndex {
   if (!config.shots.signsAreArt) return masked;
-  const zones = input.blocks.map((b) => b.zone);
+  const zones = input.blocks.map((b) => b.shotZone ?? b.zone);
   const lettering = [
-    ...input.lines.filter((l) => !((l.kind === 'sfx' || l.kind === 'noise') && !zones.some((z) => intersect(z, l)))),
+    ...input.lines.filter(
+      (l) => l.kind !== 'system' && !((l.kind === 'sfx' || l.kind === 'noise') && !zones.some((z) => intersect(z, l))),
+    ),
     ...zones,
   ];
   return new DetailIndex(maskLettering(input.detail, lettering));
 }
 
+const HANGUL_RE = /[\uAC00-\uD7A3\u3131-\u318E]/;
+
+/** True when a line is a high-confidence numeric UI display (phone balance, price, percentage, timer). */
+const isNumericDisplayNoise = (l: TextLine) =>
+  l.kind === 'noise' && l.readConf >= 0.8 && /\d{2,}/.test(l.read);
+
+/**
+ * True when an unreadable `noise` box is a large OCR false-positive on rich drawn art (e.g. a
+ * shadowed grinning face, sword-drawing torso, or dense action strokes) rather than a standalone
+ * SFX on a flat panel background. Masking such a huge non-flat box erases real art and causes
+ * `empty_stretch` to slice characters in half or drop panels. Pure SFX panels sit on a uniform
+ * background (`bgFrac >= 0.48`) or carry readable Hangul.
+ */
+export const isArtNoise = (l: TextLine, stripWidth: number) => {
+  if (l.kind !== 'noise') return false;
+  const w = l.x1 - l.x0;
+  const h = l.y1 - l.y0;
+  if (h < 0.2 * stripWidth || w * h < 0.08 * stripWidth * stripWidth) return false;
+  if (HANGUL_RE.test(l.readKo ?? '') || l.readConf >= 0.55) return false;
+  return l.bgFrac < 0.48;
+};
+
+/** Lines to mask from the primary drawn-detail map: dialogue, sfx, watermarks and small/flat-bg noise,
+ *  preserving system windows, crisp numeric UI displays, and giant false-positive boxes over drawn art. */
+const maskedLines = (lines: TextLine[], stripWidth: number) =>
+  lines.filter((l) => l.kind !== 'system' && !isNumericDisplayNoise(l) && !isArtNoise(l, stripWidth));
+
 /** Debugging (scripts/why-small.ts): how the planner would judge some boxes inside one panel. */
 export function explainBoxes(panel: Panel, input: ShotInput, boxes: Rect[]) {
-  const lettering = [...input.lines, ...input.blocks.map((b) => b.zone)];
+  const lettering = [...maskedLines(input.lines, input.width), ...input.blocks.map((b) => b.shotZone ?? b.zone)];
   const idx = new DetailIndex(maskLettering(input.detail, lettering));
+  if (panel.role === 'system_window') {
+    const swPlanner = new SystemWindowPlanner(input, idx, panel);
+    return boxes.map((r) => swPlanner.explain(r));
+  }
   let planner = new PanelPlanner(input, idx, panel, idx);
   if (config.shots.signsAreArt && !planner.plan().length) planner = new PanelPlanner(input, idx, panel, signsIndex(input, idx));
   return boxes.map((r) => planner.explain(r));
@@ -1077,7 +1626,7 @@ function dropLeftovers(panels: Panel[], plans: Candidate[][], width: number): vo
   const leftover = new Set<Candidate>();
   for (const [i, panel] of panels.entries()) {
     for (const s of plans[i]) {
-      if (s.tier !== 'B' || strong(s)) continue;
+      if (s.tier !== 'B' || s.focus === 'system_window' || strong(s)) continue;
       for (const side of ['above', 'below'] as const) {
         const cut = side === 'above' ? panel.top : panel.bottom;
         const j = side === 'above' ? i - 1 : i + 1;
@@ -1098,8 +1647,10 @@ function dropLeftovers(panels: Panel[], plans: Candidate[][], width: number): vo
 }
 
 export function planShots(panels: Panel[], input: ShotInput): Shot[] {
-  const lettering = [...input.lines, ...input.blocks.map((b) => b.zone)];
+  // System-window lettering, numeric UI displays, and giant art-texture noise are visual content, not dialogue to erase.
+  const lettering = [...maskedLines(input.lines, input.width), ...input.blocks.map((b) => b.shotZone ?? b.zone)];
   const detail = new DetailIndex(maskLettering(input.detail, lettering));
+  const systemWindows = input.systemWindows ?? [];
   let signs: DetailIndex | undefined;
   const plans: Candidate[][] = panels.map(() => []);
   for (const [i, panel] of panels.entries()) {
@@ -1109,11 +1660,131 @@ export function planShots(panels: Panel[], input: ShotInput): Shot[] {
       panel.videoSkip = 'credits';
       continue;
     }
+    if (panel.role === 'system_window') {
+      const swPlanner = new SystemWindowPlanner(input, detail, panel);
+      plans[i] = swPlanner.plan();
+      if (!plans[i].length) panel.videoSkip = swPlanner.mainReject();
+      continue;
+    }
     if (panel.role !== 'art' && panel.role !== 'art_text') continue;
     const planner = new PanelPlanner(input, detail, panel, detail);
     plans[i] = planner.plan();
     if (!plans[i].length && config.shots.signsAreArt) plans[i] = new PanelPlanner(input, detail, panel, (signs ??= signsIndex(input, detail))).plan();
-    if (!plans[i].length) panel.videoSkip = planner.mainReject();
+    // Tall art panel uncovered-band recovery: when a tall panel (>= 2W) has a dramatic lower/upper
+    // region (>= 1.05W) left completely uncovered by its people shots (e.g. a kneeling/prostrating
+    // figure whose face is hidden inside a single giant person box spanning the whole tall panel),
+    // recover at most one clean, visually rich full-width detail/action shot from that gap.
+    if (plans[i].length && panel.contentY1 - panel.contentY0 >= 2.0 * input.width) {
+      const sorted = [...plans[i]].sort((a, b) => a.y0 - b.y0);
+      const gaps: [number, number][] = [];
+      let cursor = panel.contentY0;
+      for (const s of sorted) {
+        if (s.y0 > cursor) gaps.push([cursor, s.y0]);
+        cursor = Math.max(cursor, s.y1);
+      }
+      if (panel.contentY1 > cursor) gaps.push([cursor, panel.contentY1]);
+      const extraGapShots: Candidate[] = [];
+      for (const [gy0, gy1] of gaps) {
+        if (gy1 - gy0 < 1.05 * input.width) continue;
+        // Identify an oversized full-width multi-figure person box (>= 2.2W tall, >= 0.75W wide)
+        // extending far (>= 0.9W) into this uncovered band (e.g. standing figure + kneeling figure).
+        const tallCrossing = input.persons.filter(
+          (pr) =>
+            pr.score >= 0.75 &&
+            pr.x1 - pr.x0 >= 0.75 * input.width &&
+            pr.y1 - pr.y0 >= 2.2 * input.width &&
+            pr.y0 < gy0 &&
+            pr.y1 - gy0 >= 0.9 * input.width,
+        );
+        // Trim any trailing dialogue block at the very bottom of the gap so a recovered lower beat
+        // doesn't swallow bottom speech lines just to maximize box height.
+        let effY1 = gy1;
+        for (const b of input.blocks) {
+          if (b.text.y0 > gy0 + 0.85 * input.width && b.text.y0 < effY1 && b.text.y1 >= gy1 - 0.45 * input.width) {
+            effY1 = Math.min(effY1, b.text.y0 - 6);
+          }
+        }
+        if (effY1 - gy0 < 0.85 * input.width) continue;
+        const gapInput: ShotInput = {
+          ...input,
+          persons: [
+            ...input.persons.filter((pr) => {
+              if (pr.y1 - pr.y0 < 1.8 * input.width) return true;
+              return pr.y0 >= gy0 - 0.1 * input.width && pr.y1 <= effY1 + 0.1 * input.width;
+            }),
+            // Clip tall crossing multi-figure boxes to the lower band so a dramatic kneeling/action
+            // beat isn't discarded as a 'fragment', verified below by strict contrast/detail gates.
+            ...tallCrossing.map((pr) => ({ ...pr, y0: gy0, y1: Math.min(pr.y1, effY1) })),
+          ],
+        };
+        const subPanel: Panel = { ...panel, y0: gy0, y1: effY1, contentY0: gy0, contentY1: effY1 };
+        const subShots = new PanelPlanner(gapInput, detail, subPanel, detail).plan().filter((c) => {
+          if (c.x1 - c.x0 < 0.85 * input.width || c.screens < 1.1) return false;
+          if (c.dialogueLines > 0 || c.emptyShare > 0.15) return false;
+          const d = detail.of(c);
+          if (c.tier === 'A') {
+            if (c.focus === 'face') return true;
+            // Lower-band clipped body shot: require clean framing + strong drawn detail/contrast
+            // so plain legs/empty coat never pass, while distinct kneeling/action figures do.
+            return (
+              tallCrossing.length > 0 &&
+              c.dialogueShare <= 0.1 &&
+              d.contrast >= 50 &&
+              d.busyArea >= 0.13 * area(c)
+            );
+          }
+          return (
+            c.dialogueShare <= 0.04 &&
+            c.score >= 0.48 &&
+            d.iso >= 0.018 &&
+            d.contrast >= 42 &&
+            d.busyArea >= 0.45 * area(c)
+          );
+        });
+        if (subShots.length) extraGapShots.push(subShots[0]);
+      }
+      if (extraGapShots.length) plans[i] = [...plans[i], ...extraGapShots].sort((a, b) => a.y0 - b.y0);
+    }
+    // Fallback or supplement for art/art_text panels containing system windows:
+    // - If normal planning found no shot, plan the whole panel with SystemWindowPlanner.
+    // - If normal planning found people/art shots that leave system window(s) outside those shots
+    //   in separate vertical bands (e.g. glowing status/notification windows above or below a character
+    //   in a tall panel), plan non-overlapping system_window shots in those uncovered bands.
+    const panelBand: Rect = { x0: 0, y0: panel.contentY0, x1: input.width, y1: panel.contentY1 };
+    const panelSysWins = config.systemWindows.enabled
+      ? systemWindows.filter((sw) => {
+          const ov = intersect(sw.zone, panelBand);
+          return ov !== null && ov.y1 - ov.y0 >= 0.3 * Math.max(1, sw.zone.y1 - sw.zone.y0);
+        })
+      : [];
+    if (!plans[i].length && panelSysWins.length) {
+      const swPlanner = new SystemWindowPlanner(input, detail, panel);
+      plans[i] = swPlanner.plan();
+      if (!plans[i].length) panel.videoSkip = swPlanner.mainReject();
+    } else if (plans[i].length && panelSysWins.length) {
+      const covered = (sw: SystemWindow) => plans[i].some((s) => inter(sw.zone, s) >= 0.75 * Math.max(1, area(sw.zone)));
+      const uncovered = panelSysWins.filter((sw) => !covered(sw));
+      if (uncovered.length) {
+        const sorted = [...plans[i]].sort((a, b) => a.y0 - b.y0);
+        const gaps: [number, number][] = [];
+        let cursor = panel.contentY0;
+        for (const s of sorted) {
+          if (s.y0 > cursor) gaps.push([cursor, s.y0]);
+          cursor = Math.max(cursor, s.y1);
+        }
+        if (panel.contentY1 > cursor) gaps.push([cursor, panel.contentY1]);
+        const extra: Candidate[] = [];
+        for (const [gy0, gy1] of gaps) {
+          const gapRect: Rect = { x0: 0, y0: gy0, x1: input.width, y1: gy1 };
+          if (!uncovered.some((sw) => { const ov = intersect(sw.zone, gapRect); return ov !== null && ov.y1 - ov.y0 >= 0.6 * Math.max(1, sw.zone.y1 - sw.zone.y0); })) continue;
+          const subPanel: Panel = { ...panel, y0: gy0, y1: gy1, contentY0: gy0, contentY1: gy1 };
+          extra.push(...new SystemWindowPlanner(input, detail, subPanel).plan());
+        }
+        if (extra.length) plans[i] = [...plans[i], ...extra].sort((a, b) => a.y0 - b.y0);
+      }
+    } else if (!plans[i].length) {
+      panel.videoSkip = planner.mainReject();
+    }
   }
   dropLeftovers(panels, plans, input.width);
   const shots: Shot[] = [];

@@ -94,6 +94,36 @@ describe('credit pages', () => {
     const lines = [line(8, 'CHECK OUT OUR OTHER WORKS', 'text'), line(8, 'STONESCAPE.XYZ', 'watermark'), line(9, 'VALHALLA SAGA', 'text')];
     expect(findCreditPages(pages, lines, W)).toEqual([8, 9, 10]);
   });
+
+  it('does not treat a small corner watermark badge or dialogue mentioning "scans" as a credit page', () => {
+    const longPages: PageInfo[] = Array.from({ length: 8 }, (_, i) => ({
+      index: i + 1, file: `${i + 1}.jpg`, y0: i * 11500, y1: (i + 1) * 11500, width: W,
+    }));
+    const badge = (page: number, y: number): TextLine[] => [
+      {
+        x0: 500, y0: (page - 1) * 11500 + y, x1: 760, y1: (page - 1) * 11500 + y + 24,
+        score: 0.9, kind: 'watermark', read: 'You can read the chapter on', readConf: 0.9,
+        why: 'part of a site banner with "EN-THUNDERSCANS.COM"', bg: 255, bgFrac: 0.9, inkFrac: 0.2,
+      },
+      {
+        x0: 500, y0: (page - 1) * 11500 + y + 26, x1: 760, y1: (page - 1) * 11500 + y + 56,
+        score: 0.9, kind: 'watermark', read: 'EN-THUNDERSCANS.COM', readConf: 0.95,
+        why: 'reads "EN-THUNDERSCANS.COM"', bg: 255, bgFrac: 0.9, inkFrac: 0.2,
+      },
+    ];
+    const dialogueScans: TextLine = {
+      x0: 100, y0: 4 * 11500 + 2000, x1: 600, y1: 4 * 11500 + 2042,
+      score: 0.9, kind: 'text', read: 'BIOMETRIC SCANS BACKED BY', readConf: 0.95,
+      why: 'reads "BIOMETRIC SCANS BACKED BY"', bg: 255, bgFrac: 0.9, inkFrac: 0.2,
+    };
+    const endBanner: TextLine[] = [
+      { ...line(8, 'READ ONLY AT', 'text', 50), y0: 7 * 11500 + 10000, y1: 7 * 11500 + 10050 },
+      { ...line(8, 'SCANS', 'text', 200), y0: 7 * 11500 + 10100, y1: 7 * 11500 + 10300 },
+      { ...line(8, 'EN-THUNDERSCANS.COM', 'watermark', 48), y0: 7 * 11500 + 10400, y1: 7 * 11500 + 10448 },
+    ];
+    const all = [...badge(3, 4000), dialogueScans, ...badge(5, 5000), ...badge(8, 3000), ...endBanner];
+    expect(findCreditPages(longPages, all, W)).toEqual([8]);
+  });
 });
 
 describe('credit panels on a page shared with the story', () => {
@@ -130,5 +160,22 @@ describe('credit panels on a page shared with the story', () => {
     const blocks: TextBlock[] = [{ id: 0, lines: [0], text: { x0: 100, y0: 9200, x1: 600, y1: 9240 }, bubble: { x0: 80, y0: 9150, x1: 620, y1: 9300 }, zone: { x0: 80, y0: 9150, x1: 620, y1: 9300 } }];
     const credits = creditPanels(panels, pages, [10], lines, blocks);
     expect(credits.map((p) => p.index)).toEqual([11]);
+  });
+
+  it('excludes end-of-chapter release-schedule and like/comment/favorite promo skits', () => {
+    const panels = [panel(9, 9000, 9300), panel(10, 9350, 9550), panel(11, 9600, 9800), panel(12, 9850, 10000)];
+    const lines = [
+      text(9100, "IT'S ACTUALLY HER? TALK ABOUT BAD LUCK!"),
+      text(9400, 'NEW WORK RELEASED - TWO UPDATES PER WEEK?'),
+      text(9650, 'DOUBLE UPDATES EVERY FRIDAY AND SATURDAY.'),
+      text(9700, 'PLEASE LIKE, COMMENT, AND FAVORITE!'),
+      text(9900, 'EN-THUNDERSCANS.COM', 'watermark'),
+    ];
+    const blocks: TextBlock[] = [
+      { id: 0, lines: [0], text: { x0: 100, y0: 9100, x1: 600, y1: 9140 }, bubble: { x0: 80, y0: 9060, x1: 620, y1: 9180 }, zone: { x0: 80, y0: 9060, x1: 620, y1: 9180 } },
+    ];
+    expect(findCreditPages(pages, lines, W)).toEqual([10]);
+    const credits = creditPanels(panels, pages, [10], lines, blocks);
+    expect(credits.map((p) => p.index)).toEqual([10, 11, 12]);
   });
 });
