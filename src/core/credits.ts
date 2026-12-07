@@ -3,6 +3,14 @@ import type { PageInfo, Panel, TextBlock, TextLine } from './types.ts';
 /** Scanlation credits, promo and publisher pages sit at the start and the end of a chapter. */
 const HEAD_PAGES = 3;
 const TAIL_PAGES = 5;
+/** A site banner filling this share of a panel's rows makes the panel a banner card. */
+const BANNER_SHARE = 0.3;
+/** Narration has at least this many words; fewer, with no one speaking them, is a logo or a title. */
+const STORY_WORDS = 4;
+/** A line that names a site: a domain, a Discord or web link. */
+const SITE_RE = /\b[a-z0-9-]+\s?\.\s?(com|net|org|gg|io|me|co|xyz|to|site|online|club|info|cc|tv|app)\b|discord|https?:|www\./i;
+/** Lines of one banner sit at most this many line heights apart. */
+const BANNER_GAP = 1.5;
 
 /**
  * Promo wording, counted only on those pages. Story dialogue rarely says these, and almost never
@@ -132,13 +140,48 @@ export function findCreditPages(pages: PageInfo[], lines: TextLine[], width: num
   return [...out].sort((a, b) => a - b);
 }
 
+/** Lines lettered together with a site line (a stacked banner), chained, each group with its rows. */
+function siteBanners(lines: TextLine[]): { member: Set<TextLine>; groups: TextLine[][] } {
+  const seed = (l: TextLine) =>
+    (l.kind === 'watermark' && (l.why.startsWith('part of a site banner') || l.why.startsWith('small lettering in a site banner'))) ||
+    ((l.kind === 'watermark' || l.kind === 'text') && SITE_RE.test(l.read));
+  const stacked = (a: TextLine, b: TextLine) => {
+    const h = Math.max(a.y1 - a.y0, b.y1 - b.y0);
+    const gap = Math.max(a.y0 - b.y1, b.y0 - a.y1);
+    const cols = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+    return gap >= -h && gap <= BANNER_GAP * h && cols >= 0.4 * Math.min(a.x1 - a.x0, b.x1 - b.x0);
+  };
+  const groups: TextLine[][] = [];
+  const member = new Set<TextLine>();
+  for (const s of lines) {
+    if (!seed(s) || member.has(s)) continue;
+    const g = [s];
+    member.add(s);
+    for (let i = 0; i < g.length; i++) {
+      for (const m of lines) {
+        if (member.has(m) || (m.kind !== 'text' && m.kind !== 'watermark')) continue;
+        if (stacked(g[i], m)) {
+          g.push(m);
+          member.add(m);
+        }
+      }
+    }
+    groups.push(g);
+  }
+  return { member, groups };
+}
+
 /**
- * Panels to leave out as credits, among those mostly on a credit page. The story starts or ends
- * on the same page as the promo, so reading order decides: at the start of the chapter, every
- * panel up to the last one holding a promo line; at the end, every panel from the first one
- * holding a promo line, except panels with a speech balloon and no promo line (story dialogue
- * between promo lines). A single small corner watermark stamped on a story panel does not mark
- * that panel as credits. A credit page without any promo panel is left out whole.
+ * Panels to leave out as credits. A panel is credits by what it is, not by where a promo line sits:
+ * - a promo panel says something to the reader: promo wording of its own (outside a site banner:
+ *   "support us", "two updates per week", a publisher's staff list), or a site banner
+ *   ("read at <site>", "exclusively on our website: <site>") filling a good part of it;
+ * - a card is a promo panel with nothing else in it: no person, no story lettering, no system window.
+ * A site banner stamped into a story panel is a watermark: the panel stays story (the banner is
+ * blurred in the video shots). The credit block at each end of the chapter is the run of panels
+ * from the chapter's edge to the innermost promo panel on a credit page, over panels without story
+ * lettering (art of the scan group's own end comic); the first story lettering or system window ends
+ * it. A card anywhere on a credit page is credits too. The result is never every panel.
  */
 export function creditPanels(
   panels: Panel[],
@@ -149,59 +192,73 @@ export function creditPanels(
 ): Panel[] {
   const width = pages[0]?.width ?? 800;
   const headPages = new Set(creditPages.filter((i) => pages.findIndex((p) => p.index === i) < HEAD_PAGES));
+  const tailPages = new Set(creditPages.filter((i) => !headPages.has(i)));
   const onPages = (p: Panel, set: Set<number>) =>
     pages
       .filter((pg) => set.has(pg.index))
       .reduce((s, pg) => s + Math.max(0, Math.min(pg.y1, p.contentY1) - Math.max(pg.y0, p.contentY0)), 0) >=
     0.5 * (p.contentY1 - p.contentY0);
-  // A line belongs to the panel its centre is in: text boxes are padded and can stick out a few
-  // pixels past the panel's content rows.
   const centreIn = (r: { y0: number; y1: number }, p: Panel) => (r.y0 + r.y1) / 2 >= p.contentY0 && (r.y0 + r.y1) / 2 < p.contentY1;
   const inside = (p: Panel) => lines.filter((l) => centreIn(l, p));
-  const panelPromos = (p: Panel) => distinctPromoLines(inside(p), width);
-  // A single small site watermark badge stamped onto a story panel (blurred in video shots) is not
-  // a promo/credits banner unless it is a large banner or accompanied by real promo wording.
-  const hasPromo = (p: Panel) => {
-    const promos = panelPromos(p);
-    if (!promos.length) return false;
-    if (promos.length >= 2) return true;
-    const only = promos[0];
-    if (only.kind === 'watermark' && only.y1 - only.y0 < 0.06 * width) return false;
-    return true;
+  const { member: inBanner, groups } = siteBanners(lines);
+  const promoSet = new Set(distinctPromoLines(lines, width));
+  // A balloon or caption holding promo wording is promo as a whole ("New work released -- two updates per week?").
+  const promoBlock = new Set<number>();
+  for (const b of blocks) if (b.lines.some((i) => promoSet.has(lines[i]) && !inBanner.has(lines[i]))) for (const i of b.lines) promoBlock.add(i);
+  const lineIndex = new Map(lines.map((l, i) => [l, i] as const));
+  const wording = (p: Panel) => inside(p).filter((l) => promoSet.has(l) && !inBanner.has(l));
+  const bannerShare = (p: Panel) => {
+    const h = Math.max(1, p.contentY1 - p.contentY0);
+    let rows = 0;
+    for (const g of groups) {
+      const own = g.filter((l) => centreIn(l, p));
+      if (!own.some((l) => promoSet.has(l))) continue;
+      rows += Math.max(...own.map((l) => l.y1)) - Math.min(...own.map((l) => l.y0));
+    }
+    return rows / h;
   };
-  // The page holding most of a panel: does it carry promo lines of its own (not only follow one)?
-  const mainPage = (p: Panel) =>
-    pages.reduce((a, b) =>
-      Math.min(b.y1, p.contentY1) - Math.max(b.y0, p.contentY0) > Math.min(a.y1, p.contentY1) - Math.max(a.y0, p.contentY0) ? b : a,
-    );
-  const promoPage = (pg: PageInfo) => {
-    const onPage = lines.filter((l) => l.y0 >= pg.y0 && l.y1 <= pg.y1 + 4);
-    const promos = distinctPromoLines(onPage, width);
-    return promos.length >= 2 || promos.some((l) => l.kind === 'watermark' && l.y1 - l.y0 >= 0.08 * width);
+  // Words of story lettering: dialogue, narration or a system window, not promo and not a site banner.
+  const storyWords = (p: Panel) =>
+    inside(p)
+      .filter((l) => l.kind === 'text' && !promoSet.has(l) && !inBanner.has(l) && !promoBlock.has(lineIndex.get(l)!))
+      .reduce((n, l) => n + (l.read.match(/[a-z]{2,}/gi)?.length ?? 0), 0);
+  const system = (p: Panel) =>
+    p.role === 'system_window' || (p.systemWindows ?? 0) > 0 || inside(p).some((l) => l.kind === 'system');
+  const balloon = (p: Panel) => blocks.some((b) => b.bubble !== null && centreIn(b.text, p));
+  const people = (p: Panel) => p.heads > 0 || p.persons > 0;
+  const promo = (p: Panel) => wording(p).length > 0 || bannerShare(p) >= BANNER_SHARE;
+  // Story: a system window, or story lettering spoken by someone (a person or a balloon) or long
+  // enough to be narration. A logo, a title or "To be continued" with no one in it is not.
+  const story = (p: Panel) => {
+    if (promo(p)) return false;
+    if (system(p)) return true;
+    const words = storyWords(p);
+    return words > 0 && (people(p) || balloon(p) || words >= STORY_WORDS);
   };
-  // Story dialogue or a story system window swept in after the end promo starts: a balloon or
-  // system window with no promo line, on a page that has none of its own (a catalog title box on a
-  // promo page is not story).
-  const storyBalloon = (p: Panel) =>
-    !hasPromo(p) &&
-    !promoPage(mainPage(p)) &&
-    (p.role === 'system_window' || blocks.some((b) => b.bubble !== null && centreIn(b.text, p)));
-  // A promo panel can sit mostly on the page next to the credit page ("check out our other works").
+  const card = (p: Panel) =>
+    promo(p) && !people(p) && !system(p) && storyWords(p) < STORY_WORDS && (wording(p).length >= 2 || bannerShare(p) >= BANNER_SHARE);
   const touches = (p: Panel, set: Set<number>) => pages.some((pg) => set.has(pg.index) && p.contentY1 > pg.y0 && p.contentY0 < pg.y1);
-  const promoPanel = (p: Panel, set: Set<number>) => touches(p, set) && panelPromos(p).length >= 2;
-  const near = (p: Panel, set: Set<number>) => onPages(p, set) || promoPanel(p, set);
+  const near = (p: Panel, set: Set<number>) => onPages(p, set) || (touches(p, set) && promo(p));
 
-  const out: Panel[] = [];
-  const head = panels.filter((p) => near(p, headPages));
-  if (head.length) {
-    const last = head.map(hasPromo).lastIndexOf(true);
-    out.push(...(last >= 0 ? head.slice(0, last + 1) : head));
+  // How many panels from the start of `seq` (the chapter's edge inwards) form the credit block.
+  const run = (seq: Panel[], set: Set<number>): number => {
+    let last = -1;
+    for (const [i, p] of seq.entries()) {
+      if (!near(p, set)) break;
+      if (story(p)) break;
+      if (promo(p)) last = i;
+    }
+    return last + 1;
+  };
+  const out = new Set<Panel>();
+  if (headPages.size) for (const p of panels.slice(0, run(panels, headPages))) out.add(p);
+  if (tailPages.size) {
+    const rev = [...panels].reverse();
+    for (const p of rev.slice(0, run(rev, tailPages))) out.add(p);
   }
-  const tailPages = new Set(creditPages.filter((i) => !headPages.has(i)));
-  const tail = panels.filter((p) => near(p, tailPages));
-  if (tail.length) {
-    const first = tail.map(hasPromo).indexOf(true);
-    out.push(...(first >= 0 ? tail.slice(first).filter((p) => !storyBalloon(p)) : tail));
-  }
-  return out;
+  const all = new Set([...headPages, ...tailPages]);
+  for (const p of panels) if (card(p) && touches(p, all)) out.add(p);
+  // Never the whole chapter: if nothing in it reads as story, the detections failed, not the art.
+  if (out.size >= panels.length) return [];
+  return panels.filter((p) => out.has(p));
 }

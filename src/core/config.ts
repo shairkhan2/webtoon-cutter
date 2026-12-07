@@ -2,7 +2,7 @@
  * Every tunable in one place. Geometric values are fractions of the strip width (W)
  * so the same settings work for 690, 720, 800 or 900 px wide series.
  */
-export const PIPELINE_VERSION = 'ts-2.8.0';
+export const PIPELINE_VERSION = 'ts-2.8.1';
 
 export const config = {
   load: {

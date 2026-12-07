@@ -114,10 +114,16 @@ credits page. Promo lines are site lines plus promo wording ("read only at", "th
 "join our", "exclusively on", "dear readers", recruiting, a list of roles, a group name with
 "scans"), the publisher's staff page ("PD / Studio") and the Korean publisher's copyright and staff
 lines (저작권, 원작, 각색 ...). Every page after the end promo goes with it (catalogs of the group's
-other series), and every page before the start promo. On a page shared with the story, reading
-order decides which panels go: at the start, up to the last panel with a promo line; at the end,
-from the first one, keeping story balloons. For a group whose watermark is a bare name with no
-domain, add the name to `data/sources.json`: `{ "names": ["Some Group"] }`.
+other series), and every page before the start promo. On those pages a panel is credits by what
+it is, not by where a promo line sits. A promo panel has promo wording of its own ("support us",
+"two updates per week", a staff list) or is mostly a site banner; a card is a promo panel with no
+person, story lettering or system window in it. A site banner stamped into a story panel
+("exclusively on our website: ...") is a watermark: the panel stays story and the banner is blurred
+in its video shots. At each end of the chapter the credits are the panels from the edge to the
+innermost promo panel, over panels without story lettering (the art of a group's own end comic); the
+first story lettering or system window stops the walk. A card anywhere on those pages is credits too,
+and a chapter is never all credits. For a group whose watermark is a bare name with no domain, add
+the name to `data/sources.json`: `{ "names": ["Some Group"] }`.
 
 **Watermarks in video shots.** Site lettering inside a shot (a corner badge, a logo with its
 ".com", a "READ AT ..." banner) is blurred in the video image only; reader panels and the strip
