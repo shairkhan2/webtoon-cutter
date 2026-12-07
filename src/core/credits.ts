@@ -206,7 +206,18 @@ export function creditPanels(
   const promoBlock = new Set<number>();
   for (const b of blocks) if (b.lines.some((i) => promoSet.has(lines[i]) && !inBanner.has(lines[i]))) for (const i of b.lines) promoBlock.add(i);
   const lineIndex = new Map(lines.map((l, i) => [l, i] as const));
-  const wording = (p: Panel) => inside(p).filter((l) => promoSet.has(l) && !inBanner.has(l));
+  // A site logo stamped small on story art (read as "ELFTOON" repeating on several pages, and ".com")
+  // is not wording, unless the panel says something to the reader besides ("more chapters on our website").
+  const stamp = (l: TextLine) =>
+    l.kind === 'watermark' &&
+    l.y1 - l.y0 < 0.06 * width &&
+    !PROMO_RE.test(l.read) &&
+    (l.why.startsWith('repeats on several pages') || /^\W*(com|net|org|gg|io|me|co|xyz|to|site)\W*$/i.test(l.read));
+  const wording = (p: Panel) => {
+    const own = inside(p).filter((l) => promoSet.has(l) && !inBanner.has(l));
+    const logoOnly = own.length > 0 && own.every(stamp) && !inside(p).some((l) => inBanner.has(l) || PROMO_RE.test(l.read));
+    return logoOnly ? [] : own;
+  };
   const bannerShare = (p: Panel) => {
     const h = Math.max(1, p.contentY1 - p.contentY0);
     let rows = 0;
