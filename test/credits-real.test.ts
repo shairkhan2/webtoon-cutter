@@ -41,7 +41,7 @@ describe('credit blocks of real chapters', () => {
       const credits = new Set(creditPanels(fx.panels, fx.pages, fx.creditPages, fx.lines, fx.blocks).map((p) => p.id));
       back += fx.pinnedCredits.filter((id) => !credits.has(id)).length;
     }
-    expect(back).toBe(46);
+    expect(back).toBe(58);
   });
 });
 

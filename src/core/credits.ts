@@ -192,7 +192,9 @@ export function creditPanels(
 ): Panel[] {
   const width = pages[0]?.width ?? 800;
   const headPages = new Set(creditPages.filter((i) => pages.findIndex((p) => p.index === i) < HEAD_PAGES));
-  const tailPages = new Set(creditPages.filter((i) => !headPages.has(i)));
+  // In a chapter of two or three pages the last page is also among the first three: it is an end too.
+  const lastPage = pages[pages.length - 1]?.index;
+  const tailPages = new Set(creditPages.filter((i) => !headPages.has(i) || (i === lastPage && pages.length > 1)));
   const onPages = (p: Panel, set: Set<number>) =>
     pages
       .filter((pg) => set.has(pg.index))
@@ -237,7 +239,11 @@ export function creditPanels(
     p.role === 'system_window' || (p.systemWindows ?? 0) > 0 || inside(p).some((l) => l.kind === 'system');
   const balloon = (p: Panel) => blocks.some((b) => b.bubble !== null && centreIn(b.text, p));
   const people = (p: Panel) => p.heads > 0 || p.persons > 0;
-  const promo = (p: Panel) => wording(p).length > 0 || bannerShare(p) >= BANNER_SHARE;
+  // A site banner over a drawing with no one in it and no story lettering ("READ AT <site> TO SUPPORT US!" over a sky).
+  // A logo alone ("ELFTOON" over ".com" on a street drawing) is not such a banner: it must say something.
+  const talks = (p: Panel) => groups.some((g) => g.some((l) => centreIn(l, p)) && g.some((l) => PROMO_RE.test(l.read)));
+  const bannerOnly = (p: Panel) => talks(p) && bannerShare(p) > 0 && !people(p) && !system(p) && storyWords(p) === 0;
+  const promo = (p: Panel) => wording(p).length > 0 || bannerShare(p) >= BANNER_SHARE || bannerOnly(p);
   // Story: a system window, or story lettering spoken by someone (a person or a balloon) or long
   // enough to be narration. A logo, a title or "To be continued" with no one in it is not.
   const story = (p: Panel) => {
